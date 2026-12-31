@@ -1,0 +1,44 @@
+{
+  "threads-16-mapped": {
+    "tok_s": 61.8401,
+    "wall_s": 3.5265637040138245,
+    "p50_ms": 15.843,
+    "p99_ms": 34.198,
+    "matches_first": true
+  },
+  "threads-16-pinned": {
+    "tok_s": 64.1844,
+    "wall_s": 4.281119307037443,
+    "p50_ms": 15.304,
+    "p99_ms": 31.454,
+    "matches_first": true
+  },
+  "threads-4-mapped": {
+    "tok_s": 48.8322,
+    "wall_s": 3.917438437230885,
+    "p50_ms": 20.124,
+    "p99_ms": 38.104,
+    "matches_first": true
+  },
+  "threads-4-pinned": {
+    "tok_s": 50.3526,
+    "wall_s": 4.686198757961392,
+    "p50_ms": 19.459,
+    "p99_ms": 36.43,
+    "matches_first": true
+  },
+  "threads-8-mapped": {
+    "tok_s": 55.4963,
+    "wall_s": 3.7141279852949083,
+    "p50_ms": 17.605,
+    "p99_ms": 35.124,
+    "matches_first": true
+  },
+  "threads-8-pinned": {
+    "tok_s": 58.3618,
+    "wall_s": 4.444185146130621,
+    "p50_ms": 16.904,
+    "p99_ms": 32.97,
+    "matches_first": true
+  }
+}

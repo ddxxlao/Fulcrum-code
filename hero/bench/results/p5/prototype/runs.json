@@ -1,0 +1,68 @@
+[
+  {
+    "prompt": "code",
+    "tokens": 256,
+    "decode_ms": 6156.5,
+    "tok_s": 41.58206773329002,
+    "wall_s": 11.446269080042839,
+    "hits": 81746,
+    "transfers": 25610,
+    "verified": 12288,
+    "token_sha256": "f42d4c569d3de17041e97ce77c0797a48e4167aca769f478948be451a2da968b"
+  },
+  {
+    "prompt": "facts",
+    "tokens": 256,
+    "decode_ms": 5917.3,
+    "tok_s": 43.26297466750038,
+    "wall_s": 11.245209094020538,
+    "hits": 87766,
+    "transfers": 21254,
+    "verified": 12288,
+    "token_sha256": "abd8cca02f2d697facc9b692d15301dd7005d026bf1f375860c286b95ce2e477"
+  },
+  {
+    "prompt": "math",
+    "tokens": 256,
+    "decode_ms": 7531.6,
+    "tok_s": 33.99012162090392,
+    "wall_s": 13.817148483009078,
+    "hits": 84333,
+    "transfers": 23738,
+    "verified": 12288,
+    "token_sha256": "ba48c849d2c29b470b04924f6c200affabb93c562f2bb5fad1e449bda50234e3"
+  },
+  {
+    "prompt": "prose",
+    "tokens": 256,
+    "decode_ms": 6325.1,
+    "tok_s": 40.4736684004996,
+    "wall_s": 11.845140064018779,
+    "hits": 87625,
+    "transfers": 21484,
+    "verified": 12288,
+    "token_sha256": "6cf32977d689d17f5ccb11a5eaac1b7b2293755392037720bd462a6dfc1a78fb"
+  },
+  {
+    "prompt": "summary",
+    "tokens": 256,
+    "decode_ms": 5647.8,
+    "tok_s": 45.327384114168346,
+    "wall_s": 11.363215498975478,
+    "hits": 87938,
+    "transfers": 21089,
+    "verified": 12288,
+    "token_sha256": "4ccacbeb3817c35ebdb62a6e47bae83e6dc1a74573a68cd5fa2ddf50be14a97a"
+  },
+  {
+    "prompt": "zh",
+    "tokens": 256,
+    "decode_ms": 5887.3,
+    "tok_s": 43.48343043500416,
+    "wall_s": 11.56727413891349,
+    "hits": 87815,
+    "transfers": 21354,
+    "verified": 12288,
+    "token_sha256": "e63ff5ff44ab01853a9b169e01abe68ea1b3b805b50a3e84179b9227b67b11bc"
+  }
+]

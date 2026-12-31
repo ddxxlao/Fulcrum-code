@@ -1,0 +1,122 @@
+[
+  {
+    "rep": 1,
+    "arm": "parallel",
+    "profile": [
+      136.918,
+      8.25,
+      57.477,
+      1,
+      1
+    ],
+    "wall_s": 7.140374755952507,
+    "decode_ms": 2783.7,
+    "tok_s": 22.990983223766932,
+    "plan_ms": 17.531,
+    "pool_run_ms": 14.406,
+    "transfers": 16927,
+    "hits": 5603,
+    "verified": 3072,
+    "token_sha256": "6d6f644772d7bc31fe55463892bd2ecea374383db4f4cc2d98922b3a3da1ed70"
+  },
+  {
+    "rep": 1,
+    "arm": "serial",
+    "profile": [
+      136.918,
+      8.25,
+      57.477,
+      1,
+      1
+    ],
+    "wall_s": 8.492425065953285,
+    "decode_ms": 4206.8,
+    "tok_s": 15.213463915565274,
+    "plan_ms": 41.429,
+    "pool_run_ms": 13.818,
+    "transfers": 16927,
+    "hits": 5603,
+    "verified": 3072,
+    "token_sha256": "6d6f644772d7bc31fe55463892bd2ecea374383db4f4cc2d98922b3a3da1ed70"
+  },
+  {
+    "rep": 2,
+    "arm": "serial",
+    "profile": [
+      136.918,
+      8.25,
+      57.477,
+      1,
+      1
+    ],
+    "wall_s": 8.535998431965709,
+    "decode_ms": 4206.8,
+    "tok_s": 15.213463915565274,
+    "plan_ms": 41.446,
+    "pool_run_ms": 13.81,
+    "transfers": 16927,
+    "hits": 5603,
+    "verified": 3072,
+    "token_sha256": "6d6f644772d7bc31fe55463892bd2ecea374383db4f4cc2d98922b3a3da1ed70"
+  },
+  {
+    "rep": 2,
+    "arm": "parallel",
+    "profile": [
+      136.918,
+      8.25,
+      57.477,
+      1,
+      1
+    ],
+    "wall_s": 7.068712092004716,
+    "decode_ms": 2785.5,
+    "tok_s": 22.976126368695027,
+    "plan_ms": 17.517,
+    "pool_run_ms": 14.386,
+    "transfers": 16927,
+    "hits": 5603,
+    "verified": 3072,
+    "token_sha256": "6d6f644772d7bc31fe55463892bd2ecea374383db4f4cc2d98922b3a3da1ed70"
+  },
+  {
+    "rep": 3,
+    "arm": "serial",
+    "profile": [
+      136.918,
+      8.25,
+      57.477,
+      1,
+      1
+    ],
+    "wall_s": 8.475430869031698,
+    "decode_ms": 4207.5,
+    "tok_s": 15.210932857991681,
+    "plan_ms": 41.458,
+    "pool_run_ms": 13.829,
+    "transfers": 16927,
+    "hits": 5603,
+    "verified": 3072,
+    "token_sha256": "6d6f644772d7bc31fe55463892bd2ecea374383db4f4cc2d98922b3a3da1ed70"
+  },
+  {
+    "rep": 3,
+    "arm": "parallel",
+    "profile": [
+      136.918,
+      8.25,
+      57.477,
+      1,
+      1
+    ],
+    "wall_s": 7.066010224982165,
+    "decode_ms": 2784.0,
+    "tok_s": 22.988505747126435,
+    "plan_ms": 17.486,
+    "pool_run_ms": 14.616,
+    "transfers": 16927,
+    "hits": 5603,
+    "verified": 3072,
+    "token_sha256": "6d6f644772d7bc31fe55463892bd2ecea374383db4f4cc2d98922b3a3da1ed70"
+  }
+]

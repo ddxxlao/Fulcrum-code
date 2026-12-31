@@ -1,0 +1,54 @@
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tools"))
+import setup
+
+CONFIG = {"exe": "engine/hero.exe", "args": ["--max-context", "131072"]}
+SHARED = {"reasoning_effort": "high", "temperature": 0.6}
+
+
+def write(folder: Path, name: str, data: dict) -> Path:
+    path = folder / name
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+class ModelConfigs(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.config = write(self.dir, "hero-iq3_s.json", CONFIG)
+        self.shared = write(self.dir, "hero-iq3_s.shared-settings.json", SHARED)
+        patch = mock.patch.object(setup, "other_installs", return_value=[])
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_the_start_menu_lists_the_config_but_not_its_shared_settings(self):
+        with mock.patch.object(setup, "ROOT", self.dir):
+            self.assertEqual(setup.installed_configs(), [self.config])
+
+    def test_the_last_config_of_another_install_is_never_its_shared_settings(self):
+        later = self.config.stat().st_mtime + 60
+        os.utime(self.shared, (later, later))
+        self.assertEqual(setup.previous_config([self.dir], {}), self.config)
+
+    def test_a_folder_with_only_shared_settings_has_no_config(self):
+        self.config.unlink()
+        with mock.patch.object(setup, "ROOT", self.dir):
+            self.assertEqual(setup.installed_configs(), [])
+        self.assertIsNone(setup.previous_config([self.dir], {}))
+
+
+if __name__ == "__main__":
+    unittest.main()

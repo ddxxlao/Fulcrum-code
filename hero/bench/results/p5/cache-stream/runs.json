@@ -1,0 +1,254 @@
+[
+  {
+    "rep": 1,
+    "arm": "lfu-stream",
+    "profile": [
+      136.918,
+      8.25,
+      57.477,
+      1,
+      1
+    ],
+    "wall_s": 7.123961822944693,
+    "decode_ms": 2830.2,
+    "tok_s": 22.613242880361813,
+    "plan_ms": 20.919,
+    "pool_run_ms": 14.344,
+    "transfers": 11398,
+    "hits": 13485,
+    "transfer_bytes": 16365644800,
+    "verified": 3072,
+    "token_sha256": "6d6f644772d7bc31fe55463892bd2ecea374383db4f4cc2d98922b3a3da1ed70"
+  },
+  {
+    "rep": 1,
+    "arm": "ranked",
+    "profile": [
+      136.918,
+      8.25,
+      57.477,
+      1,
+      1
+    ],
+    "wall_s": 7.033213441027328,
+    "decode_ms": 2786.0,
+    "tok_s": 22.972002871500358,
+    "plan_ms": 17.438,
+    "pool_run_ms": 14.393,
+    "transfers": 16927,
+    "hits": 5603,
+    "transfer_bytes": 24356044800,
+    "verified": 3072,
+    "token_sha256": "6d6f644772d7bc31fe55463892bd2ecea374383db4f4cc2d98922b3a3da1ed70"
+  },
+  {
+    "rep": 1,
+    "arm": "stream",
+    "profile": [
+      136.918,
+      8.25,
+      57.477,
+      1,
+      1
+    ],
+    "wall_s": 8.181004010955803,
+    "decode_ms": 3831.7,
+    "tok_s": 16.702769005924264,
+    "plan_ms": 30.587,
+    "pool_run_ms": 19.535,
+    "transfers": 16927,
+    "hits": 5603,
+    "transfer_bytes": 24356044800,
+    "verified": 3072,
+    "token_sha256": "6d6f644772d7bc31fe55463892bd2ecea374383db4f4cc2d98922b3a3da1ed70"
+  },
+  {
+    "rep": 1,
+    "arm": "lfu",
+    "profile": [
+      136.918,
+      8.25,
+      57.477,
+      1,
+      1
+    ],
+    "wall_s": 6.464839223073795,
+    "decode_ms": 2169.2,
+    "tok_s": 29.50396459524249,
+    "plan_ms": 12.226,
+    "pool_run_ms": 11.427,
+    "transfers": 11398,
+    "hits": 13485,
+    "transfer_bytes": 16365644800,
+    "verified": 3072,
+    "token_sha256": "6d6f644772d7bc31fe55463892bd2ecea374383db4f4cc2d98922b3a3da1ed70"
+  },
+  {
+    "rep": 2,
+    "arm": "lfu",
+    "profile": [
+      136.918,
+      8.25,
+      57.477,
+      1,
+      1
+    ],
+    "wall_s": 6.406384522095323,
+    "decode_ms": 2153.6,
+    "tok_s": 29.71768202080238,
+    "plan_ms": 12.166,
+    "pool_run_ms": 11.441,
+    "transfers": 11398,
+    "hits": 13485,
+    "transfer_bytes": 16365644800,
+    "verified": 3072,
+    "token_sha256": "6d6f644772d7bc31fe55463892bd2ecea374383db4f4cc2d98922b3a3da1ed70"
+  },
+  {
+    "rep": 2,
+    "arm": "ranked",
+    "profile": [
+      136.918,
+      8.25,
+      57.477,
+      1,
+      1
+    ],
+    "wall_s": 7.069147670059465,
+    "decode_ms": 2792.7,
+    "tok_s": 22.91689046442511,
+    "plan_ms": 17.487,
+    "pool_run_ms": 14.403,
+    "transfers": 16927,
+    "hits": 5603,
+    "transfer_bytes": 24356044800,
+    "verified": 3072,
+    "token_sha256": "6d6f644772d7bc31fe55463892bd2ecea374383db4f4cc2d98922b3a3da1ed70"
+  },
+  {
+    "rep": 2,
+    "arm": "lfu-stream",
+    "profile": [
+      136.918,
+      8.25,
+      57.477,
+      1,
+      1
+    ],
+    "wall_s": 7.095434452057816,
+    "decode_ms": 2823.1,
+    "tok_s": 22.67011441323368,
+    "plan_ms": 20.873,
+    "pool_run_ms": 14.295,
+    "transfers": 11398,
+    "hits": 13485,
+    "transfer_bytes": 16365644800,
+    "verified": 3072,
+    "token_sha256": "6d6f644772d7bc31fe55463892bd2ecea374383db4f4cc2d98922b3a3da1ed70"
+  },
+  {
+    "rep": 2,
+    "arm": "stream",
+    "profile": [
+      136.918,
+      8.25,
+      57.477,
+      1,
+      1
+    ],
+    "wall_s": 8.112147602019832,
+    "decode_ms": 3824.5,
+    "tok_s": 16.734213622695776,
+    "plan_ms": 30.562,
+    "pool_run_ms": 19.518,
+    "transfers": 16927,
+    "hits": 5603,
+    "transfer_bytes": 24356044800,
+    "verified": 3072,
+    "token_sha256": "6d6f644772d7bc31fe55463892bd2ecea374383db4f4cc2d98922b3a3da1ed70"
+  },
+  {
+    "rep": 3,
+    "arm": "lfu",
+    "profile": [
+      136.918,
+      8.25,
+      57.477,
+      1,
+      1
+    ],
+    "wall_s": 6.447294114041142,
+    "decode_ms": 2168.6,
+    "tok_s": 29.512127639952045,
+    "plan_ms": 12.171,
+    "pool_run_ms": 11.516,
+    "transfers": 11398,
+    "hits": 13485,
+    "transfer_bytes": 16365644800,
+    "verified": 3072,
+    "token_sha256": "6d6f644772d7bc31fe55463892bd2ecea374383db4f4cc2d98922b3a3da1ed70"
+  },
+  {
+    "rep": 3,
+    "arm": "lfu-stream",
+    "profile": [
+      136.918,
+      8.25,
+      57.477,
+      1,
+      1
+    ],
+    "wall_s": 7.12955078703817,
+    "decode_ms": 2824.0,
+    "tok_s": 22.662889518413596,
+    "plan_ms": 20.892,
+    "pool_run_ms": 14.33,
+    "transfers": 11398,
+    "hits": 13485,
+    "transfer_bytes": 16365644800,
+    "verified": 3072,
+    "token_sha256": "6d6f644772d7bc31fe55463892bd2ecea374383db4f4cc2d98922b3a3da1ed70"
+  },
+  {
+    "rep": 3,
+    "arm": "ranked",
+    "profile": [
+      136.918,
+      8.25,
+      57.477,
+      1,
+      1
+    ],
+    "wall_s": 7.080621114932001,
+    "decode_ms": 2771.8,
+    "tok_s": 23.089689010751133,
+    "plan_ms": 17.486,
+    "pool_run_ms": 14.319,
+    "transfers": 16927,
+    "hits": 5603,
+    "transfer_bytes": 24356044800,
+    "verified": 3072,
+    "token_sha256": "6d6f644772d7bc31fe55463892bd2ecea374383db4f4cc2d98922b3a3da1ed70"
+  },
+  {
+    "rep": 3,
+    "arm": "stream",
+    "profile": [
+      136.918,
+      8.25,
+      57.477,
+      1,
+      1
+    ],
+    "wall_s": 8.110374983982183,
+    "decode_ms": 3837.5,
+    "tok_s": 16.677524429967427,
+    "plan_ms": 30.566,
+    "pool_run_ms": 19.516,
+    "transfers": 16927,
+    "hits": 5603,
+    "transfer_bytes": 24356044800,
+    "verified": 3072,
+    "token_sha256": "6d6f644772d7bc31fe55463892bd2ecea374383db4f4cc2d98922b3a3da1ed70"
+  }
+]

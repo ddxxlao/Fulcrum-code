@@ -1,0 +1,30 @@
+{
+  "ranked": {
+    "tok_s": 28.281355295573306,
+    "wall_s": 14.27235392096918,
+    "plan_ms": 13.055,
+    "pool_run_ms": 11.727,
+    "transfers": 51576,
+    "hits": 45379,
+    "transfer_bytes": 74099993600,
+    "different_predictions": [
+      0,
+      0,
+      0
+    ]
+  },
+  "lfu": {
+    "tok_s": 42.11011136150544,
+    "wall_s": 11.304690929013304,
+    "plan_ms": 7.061,
+    "pool_run_ms": 7.694,
+    "transfers": 25610,
+    "hits": 81746,
+    "transfer_bytes": 36660121600,
+    "different_predictions": [
+      0,
+      0,
+      0
+    ]
+  }
+}

@@ -1,0 +1,359 @@
+[
+  {
+    "arm": "threads-20-mapped-gpu",
+    "rep": 1,
+    "profile": [
+      1000000,
+      1,
+      1,
+      1,
+      1
+    ],
+    "wall_s": 3.9740516198799014,
+    "decode_ms": 1975.619,
+    "tok_s": 48.0862,
+    "p50_ms": 20.508,
+    "p99_ms": 36.811,
+    "sha256": "e6f0ef66f05e22eb0706e0ff2d1b5f5c44eaf6cbfd0c209a811de87c1b94e13c",
+    "differences": [
+      23
+    ],
+    "teacher_sha256": "0ba25535c435100ce24706d3b9307b55abd6d069195d1c356bc1e1aefa510e9d",
+    "hits": 23376,
+    "misses": 7344,
+    "transfers": 7344
+  },
+  {
+    "arm": "threads-20-mapped-half-transfer",
+    "rep": 1,
+    "profile": [
+      66.796,
+      15.76,
+      57.9545,
+      1,
+      1
+    ],
+    "wall_s": 3.5824615908786654,
+    "decode_ms": 1559.94,
+    "tok_s": 60.8998,
+    "p50_ms": 16.013,
+    "p99_ms": 33.714,
+    "sha256": "586d0a506bca27e3ea001b9f9d57ed1694d9802033e2fd94da114557355c846e",
+    "differences": [
+      23,
+      33
+    ],
+    "teacher_sha256": "0ba25535c435100ce24706d3b9307b55abd6d069195d1c356bc1e1aefa510e9d",
+    "hits": 22332,
+    "misses": 8388,
+    "transfers": 1737
+  },
+  {
+    "arm": "threads-20-mapped-double-transfer",
+    "rep": 1,
+    "profile": [
+      66.796,
+      15.76,
+      231.818,
+      1,
+      1
+    ],
+    "wall_s": 3.5696152867749333,
+    "decode_ms": 1522.824,
+    "tok_s": 62.3841,
+    "p50_ms": 15.744,
+    "p99_ms": 36.226,
+    "sha256": "e6f0ef66f05e22eb0706e0ff2d1b5f5c44eaf6cbfd0c209a811de87c1b94e13c",
+    "differences": [
+      23
+    ],
+    "teacher_sha256": "0ba25535c435100ce24706d3b9307b55abd6d069195d1c356bc1e1aefa510e9d",
+    "hits": 19509,
+    "misses": 11211,
+    "transfers": 509
+  },
+  {
+    "arm": "threads-20-mapped-calibrated",
+    "rep": 1,
+    "profile": [
+      66.796,
+      15.76,
+      115.909,
+      1,
+      1
+    ],
+    "wall_s": 3.512618072796613,
+    "decode_ms": 1522.782,
+    "tok_s": 62.3858,
+    "p50_ms": 15.757,
+    "p99_ms": 34.13,
+    "sha256": "f4d1bbb414242317603be2b3aed689d423925ccff4b88440909ad4e7cb4461c5",
+    "differences": [],
+    "teacher_sha256": "0ba25535c435100ce24706d3b9307b55abd6d069195d1c356bc1e1aefa510e9d",
+    "hits": 21059,
+    "misses": 9661,
+    "transfers": 931
+  },
+  {
+    "arm": "threads-20-mapped-cpu",
+    "rep": 1,
+    "profile": [
+      1,
+      1,
+      1000000,
+      1,
+      1
+    ],
+    "wall_s": 3.5409626490436494,
+    "decode_ms": 1547.719,
+    "tok_s": 61.3807,
+    "p50_ms": 16.055,
+    "p99_ms": 32.965,
+    "sha256": "e6f0ef66f05e22eb0706e0ff2d1b5f5c44eaf6cbfd0c209a811de87c1b94e13c",
+    "differences": [
+      23
+    ],
+    "teacher_sha256": "0ba25535c435100ce24706d3b9307b55abd6d069195d1c356bc1e1aefa510e9d",
+    "hits": 16318,
+    "misses": 14402,
+    "transfers": 0
+  },
+  {
+    "arm": "threads-20-mapped-gpu",
+    "rep": 2,
+    "profile": [
+      1000000,
+      1,
+      1,
+      1,
+      1
+    ],
+    "wall_s": 4.055696018971503,
+    "decode_ms": 1983.245,
+    "tok_s": 47.9013,
+    "p50_ms": 20.594,
+    "p99_ms": 38.533,
+    "sha256": "e6f0ef66f05e22eb0706e0ff2d1b5f5c44eaf6cbfd0c209a811de87c1b94e13c",
+    "differences": [
+      23
+    ],
+    "teacher_sha256": "0ba25535c435100ce24706d3b9307b55abd6d069195d1c356bc1e1aefa510e9d",
+    "hits": 23376,
+    "misses": 7344,
+    "transfers": 7344
+  },
+  {
+    "arm": "threads-20-mapped-double-transfer",
+    "rep": 2,
+    "profile": [
+      66.796,
+      15.76,
+      231.818,
+      1,
+      1
+    ],
+    "wall_s": 3.5756358741782606,
+    "decode_ms": 1562.348,
+    "tok_s": 60.8059,
+    "p50_ms": 15.994,
+    "p99_ms": 32.441,
+    "sha256": "e6f0ef66f05e22eb0706e0ff2d1b5f5c44eaf6cbfd0c209a811de87c1b94e13c",
+    "differences": [
+      23
+    ],
+    "teacher_sha256": "0ba25535c435100ce24706d3b9307b55abd6d069195d1c356bc1e1aefa510e9d",
+    "hits": 19509,
+    "misses": 11211,
+    "transfers": 509
+  },
+  {
+    "arm": "threads-20-mapped-half-transfer",
+    "rep": 2,
+    "profile": [
+      66.796,
+      15.76,
+      57.9545,
+      1,
+      1
+    ],
+    "wall_s": 3.5414242511615157,
+    "decode_ms": 1555.88,
+    "tok_s": 61.0587,
+    "p50_ms": 16.006,
+    "p99_ms": 33.183,
+    "sha256": "586d0a506bca27e3ea001b9f9d57ed1694d9802033e2fd94da114557355c846e",
+    "differences": [
+      23,
+      33
+    ],
+    "teacher_sha256": "0ba25535c435100ce24706d3b9307b55abd6d069195d1c356bc1e1aefa510e9d",
+    "hits": 22332,
+    "misses": 8388,
+    "transfers": 1737
+  },
+  {
+    "arm": "threads-20-mapped-cpu",
+    "rep": 2,
+    "profile": [
+      1,
+      1,
+      1000000,
+      1,
+      1
+    ],
+    "wall_s": 3.5837634187191725,
+    "decode_ms": 1535.579,
+    "tok_s": 61.8659,
+    "p50_ms": 15.939,
+    "p99_ms": 31.481,
+    "sha256": "e6f0ef66f05e22eb0706e0ff2d1b5f5c44eaf6cbfd0c209a811de87c1b94e13c",
+    "differences": [
+      23
+    ],
+    "teacher_sha256": "0ba25535c435100ce24706d3b9307b55abd6d069195d1c356bc1e1aefa510e9d",
+    "hits": 16318,
+    "misses": 14402,
+    "transfers": 0
+  },
+  {
+    "arm": "threads-20-mapped-calibrated",
+    "rep": 2,
+    "profile": [
+      66.796,
+      15.76,
+      115.909,
+      1,
+      1
+    ],
+    "wall_s": 3.594247553963214,
+    "decode_ms": 1523.742,
+    "tok_s": 62.3465,
+    "p50_ms": 15.705,
+    "p99_ms": 33.21,
+    "sha256": "f4d1bbb414242317603be2b3aed689d423925ccff4b88440909ad4e7cb4461c5",
+    "differences": [],
+    "teacher_sha256": "0ba25535c435100ce24706d3b9307b55abd6d069195d1c356bc1e1aefa510e9d",
+    "hits": 21059,
+    "misses": 9661,
+    "transfers": 931
+  },
+  {
+    "arm": "threads-20-mapped-half-transfer",
+    "rep": 3,
+    "profile": [
+      66.796,
+      15.76,
+      57.9545,
+      1,
+      1
+    ],
+    "wall_s": 3.591255424078554,
+    "decode_ms": 1565.159,
+    "tok_s": 60.6967,
+    "p50_ms": 16.143,
+    "p99_ms": 33.67,
+    "sha256": "586d0a506bca27e3ea001b9f9d57ed1694d9802033e2fd94da114557355c846e",
+    "differences": [
+      23,
+      33
+    ],
+    "teacher_sha256": "0ba25535c435100ce24706d3b9307b55abd6d069195d1c356bc1e1aefa510e9d",
+    "hits": 22332,
+    "misses": 8388,
+    "transfers": 1737
+  },
+  {
+    "arm": "threads-20-mapped-cpu",
+    "rep": 3,
+    "profile": [
+      1,
+      1,
+      1000000,
+      1,
+      1
+    ],
+    "wall_s": 3.655719465110451,
+    "decode_ms": 1565.044,
+    "tok_s": 60.7012,
+    "p50_ms": 16.04,
+    "p99_ms": 34.249,
+    "sha256": "e6f0ef66f05e22eb0706e0ff2d1b5f5c44eaf6cbfd0c209a811de87c1b94e13c",
+    "differences": [
+      23
+    ],
+    "teacher_sha256": "0ba25535c435100ce24706d3b9307b55abd6d069195d1c356bc1e1aefa510e9d",
+    "hits": 16318,
+    "misses": 14402,
+    "transfers": 0
+  },
+  {
+    "arm": "threads-20-mapped-calibrated",
+    "rep": 3,
+    "profile": [
+      66.796,
+      15.76,
+      115.909,
+      1,
+      1
+    ],
+    "wall_s": 3.5416217637248337,
+    "decode_ms": 1516.689,
+    "tok_s": 62.6364,
+    "p50_ms": 15.566,
+    "p99_ms": 33.98,
+    "sha256": "f4d1bbb414242317603be2b3aed689d423925ccff4b88440909ad4e7cb4461c5",
+    "differences": [],
+    "teacher_sha256": "0ba25535c435100ce24706d3b9307b55abd6d069195d1c356bc1e1aefa510e9d",
+    "hits": 21059,
+    "misses": 9661,
+    "transfers": 931
+  },
+  {
+    "arm": "threads-20-mapped-gpu",
+    "rep": 3,
+    "profile": [
+      1000000,
+      1,
+      1,
+      1,
+      1
+    ],
+    "wall_s": 3.9916801638901234,
+    "decode_ms": 1978.499,
+    "tok_s": 48.0162,
+    "p50_ms": 20.522,
+    "p99_ms": 36.242,
+    "sha256": "e6f0ef66f05e22eb0706e0ff2d1b5f5c44eaf6cbfd0c209a811de87c1b94e13c",
+    "differences": [
+      23
+    ],
+    "teacher_sha256": "0ba25535c435100ce24706d3b9307b55abd6d069195d1c356bc1e1aefa510e9d",
+    "hits": 23376,
+    "misses": 7344,
+    "transfers": 7344
+  },
+  {
+    "arm": "threads-20-mapped-double-transfer",
+    "rep": 3,
+    "profile": [
+      66.796,
+      15.76,
+      231.818,
+      1,
+      1
+    ],
+    "wall_s": 3.603797946125269,
+    "decode_ms": 1536.931,
+    "tok_s": 61.8115,
+    "p50_ms": 15.911,
+    "p99_ms": 33.881,
+    "sha256": "e6f0ef66f05e22eb0706e0ff2d1b5f5c44eaf6cbfd0c209a811de87c1b94e13c",
+    "differences": [
+      23
+    ],
+    "teacher_sha256": "0ba25535c435100ce24706d3b9307b55abd6d069195d1c356bc1e1aefa510e9d",
+    "hits": 19509,
+    "misses": 11211,
+    "transfers": 509
+  }
+]

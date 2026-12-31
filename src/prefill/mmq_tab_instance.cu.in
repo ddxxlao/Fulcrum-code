@@ -1,0 +1,6 @@
+#include "@_hero_tab_cuh@"
+
+namespace hero::prefill::mmq {
+template bool mul_mat_q_tab_case<GGML_TYPE_@_hero_tab_T@>(ggml_backend_cuda_context&, const mmq_args&, const mmq_x_tab&,
+                                                         cudaStream_t);
+}

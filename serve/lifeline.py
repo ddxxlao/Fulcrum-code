@@ -1,0 +1,296 @@
+from __future__ import annotations
+
+import atexit
+import concurrent.futures
+import os
+import queue
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+from pathlib import Path
+
+from serve import winjob
+from hero_control import procs
+
+_REAL_POPEN = subprocess.Popen
+LINUX = sys.platform.startswith("linux")
+MODE = (os.environ.get("HERO_LIFELINE") or "").strip().lower()
+
+_libc = None
+if LINUX:
+    try:
+        import ctypes
+        _libc = ctypes.CDLL(None, use_errno=True)
+        _libc.prctl.argtypes = (ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong)
+    except (OSError, AttributeError):
+        _libc = None
+
+PR_SET_PDEATHSIG = 1
+
+
+class _Anchor:
+
+    def __init__(self) -> None:
+        self._jobs: queue.Queue = queue.Queue()
+        self._thread = threading.Thread(target=self._run, name="hero-lifeline-anchor", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while True:
+            fn, future = self._jobs.get()
+            try:
+                future.set_result(fn())
+            except BaseException as exc:
+                future.set_exception(exc)
+
+    def call(self, fn):
+        if threading.current_thread() is self._thread:
+            return fn()
+        future: concurrent.futures.Future = concurrent.futures.Future()
+        self._jobs.put((fn, future))
+        return future.result()
+
+
+_anchor: _Anchor | None = None
+_anchor_lock = threading.Lock()
+
+
+def _the_anchor() -> _Anchor:
+    global _anchor
+    with _anchor_lock:
+        if _anchor is None:
+            _anchor = _Anchor()
+        return _anchor
+
+
+def _die_with_parent(parent: int, then=None):
+    def run() -> None:
+        _libc.prctl(PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0)
+        if os.getppid() != parent:
+            os.kill(os.getpid(), signal.SIGKILL)
+        if then is not None:
+            then()
+    return run
+
+
+_WATCHER = r'''
+import os, signal, subprocess, sys, time
+pid, token = int(sys.argv[1]), sys.argv[2]
+for s in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+    signal.signal(s, signal.SIG_IGN)
+def start_of(p):
+    try:
+        with open("/proc/%d/stat" % p, "rb") as f:
+            raw = f.read().decode("utf-8", "replace")
+        fields = raw[raw.rindex(")") + 2:].split()
+        if fields[0] == "Z":
+            return None
+        return "l:" + fields[19]
+    except Exception:
+        pass
+    if os.path.exists("/proc/self/stat"):
+        return None
+    try:
+        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(p)], capture_output=True, text=True, timeout=5).stdout.strip()
+    except Exception:
+        return None
+    return None if not out else "p:" + out
+os.set_blocking(0, True)
+data = b""
+while True:
+    chunk = os.read(0, 16)
+    if not chunk:
+        break
+    data += chunk
+    if b"x" in data:
+        sys.exit(0)
+if token and start_of(pid) == token:
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        sys.exit(0)
+    for _ in range(40):
+        time.sleep(0.25)
+        if start_of(pid) != token:
+            sys.exit(0)
+    if start_of(pid) == token:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+'''
+
+_watchers: dict[int, subprocess.Popen] = {}
+_watchers_lock = threading.Lock()
+
+
+def _start_token(pid: int) -> str:
+    if sys.platform.startswith("linux"):
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+            rest = fields[fields.rindex(")") + 2:].split()
+            return "" if rest[0] == "Z" else "l:" + rest[19]
+        except (OSError, ValueError, IndexError):
+            if os.path.exists("/proc/self/stat"):
+                return ""
+    try:
+        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
+                             timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return "" if not out else "p:" + out
+
+
+def _watch(child: subprocess.Popen) -> None:
+    if not isinstance(child, _REAL_POPEN) or getattr(child, "pid", None) is None:
+        return
+    try:
+        watcher = subprocess.Popen([sys.executable, "-S", "-c", _WATCHER, str(child.pid), _start_token(child.pid)],
+                                   stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   close_fds=True, start_new_session=True)
+    except OSError:
+        return
+    with _watchers_lock:
+        _watchers[child.pid] = watcher
+
+
+def release(child: subprocess.Popen | None) -> None:
+    if child is None:
+        return
+    with _watchers_lock:
+        watcher = _watchers.pop(child.pid, None)
+    if watcher is None:
+        return
+    try:
+        watcher.stdin.write(b"x")
+        watcher.stdin.close()
+    except (OSError, ValueError):
+        pass
+    try:
+        watcher.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        watcher.kill()
+
+
+def mechanism() -> str:
+    if os.name == "nt":
+        return "job"
+    if LINUX and _libc is not None and MODE != "watcher":
+        return "pdeathsig"
+    return "watcher"
+
+
+_children: set = set()
+_children_lock = threading.Lock()
+
+
+def end_children(grace: float = 3.0) -> None:
+    with _children_lock:
+        alive = [c for c in _children if c.poll() is None]
+    for child in alive:
+        try:
+            child.terminate()
+        except OSError:
+            pass
+    deadline = time.monotonic() + grace
+    for child in alive:
+        try:
+            child.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except (subprocess.TimeoutExpired, OSError):
+            try:
+                child.kill()
+            except OSError:
+                pass
+
+
+atexit.register(end_children)
+
+
+def _after_exit(child: subprocess.Popen, token: str | None) -> None:
+    child.wait()
+    with _children_lock:
+        _children.discard(child)
+    release(child)
+    if token is not None:
+        procs.drop_record(child.pid, token)
+
+
+ISOLATED_ROLES = ("engine", "vision")
+
+
+def _own_group(then=None):
+    def run() -> None:
+        os.setpgid(0, 0)
+        if then is not None:
+            then()
+    return run
+
+
+def popen(args, role: str = "engine", **kw) -> subprocess.Popen:
+    how = mechanism()
+    isolate = role in ISOLATED_ROLES
+    if isolate and os.name == "nt":
+        kw["creationflags"] = kw.get("creationflags", 0) | subprocess.CREATE_NEW_PROCESS_GROUP
+    if isolate and os.name != "nt" and "start_new_session" not in kw:
+        kw["preexec_fn"] = _own_group(kw.pop("preexec_fn", None))
+    if how == "pdeathsig":
+        parent, then = os.getpid(), kw.pop("preexec_fn", None)
+        kw["preexec_fn"] = _die_with_parent(parent, then)
+        child = _the_anchor().call(lambda: subprocess.Popen(args, **kw))
+    else:
+        child = subprocess.Popen(args, **kw)
+        if how == "job":
+            winjob.contain(child)
+        else:
+            _watch(child)
+    if isinstance(child, _REAL_POPEN):
+        with _children_lock:
+            _children.add(child)
+    try:
+        token = procs.write_record(child.pid, role, profile=os.environ.get("HERO_RUNTIME_PROFILE") or None)
+        threading.Thread(target=_after_exit, args=(child, token), name="hero-lifeline-reaper", daemon=True).start()
+    except Exception:
+        pass
+    return child
+
+
+_console_handler = None
+
+
+def install_stop_handlers(request_stop, finished: threading.Event | None = None) -> None:
+    def in_main(reason: str):
+        def handler(signum, frame):
+            request_stop(reason)
+        return handler
+    for name, reason in (("SIGTERM", "sigterm"), ("SIGHUP", "sighup"), ("SIGBREAK", "sigbreak")):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            if name == "SIGHUP" and signal.getsignal(sig) == signal.SIG_IGN:
+                continue
+            signal.signal(sig, in_main(reason))
+        except (ValueError, OSError):
+            pass
+    if os.name != "nt":
+        return
+    import ctypes
+    from ctypes import wintypes
+    events = {2: "console-close", 5: "logoff", 6: "shutdown"}
+    prototype = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+
+    def on_console_event(event: int) -> bool:
+        reason = events.get(event)
+        if reason is None:
+            return False
+        request_stop(reason)
+        if finished is not None:
+            finished.wait(4.5)
+        return True
+
+    global _console_handler
+    _console_handler = prototype(on_console_event)
+    ctypes.windll.kernel32.SetConsoleCtrlHandler(_console_handler, True)

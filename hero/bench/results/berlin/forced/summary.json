@@ -1,0 +1,77 @@
+{
+  "threads-20-mapped-calibrated": {
+    "tok_s": 62.3858,
+    "wall_s": 3.5416217637248337,
+    "p50_ms": 15.705,
+    "p99_ms": 33.98,
+    "hits": 21059,
+    "misses": 9661,
+    "transfers": 931,
+    "matches_reference": true,
+    "different_predictions": [
+      0,
+      0,
+      0
+    ]
+  },
+  "threads-20-mapped-cpu": {
+    "tok_s": 61.3807,
+    "wall_s": 3.5837634187191725,
+    "p50_ms": 16.04,
+    "p99_ms": 32.965,
+    "hits": 16318,
+    "misses": 14402,
+    "transfers": 0,
+    "matches_reference": false,
+    "different_predictions": [
+      1,
+      1,
+      1
+    ]
+  },
+  "threads-20-mapped-double-transfer": {
+    "tok_s": 61.8115,
+    "wall_s": 3.5756358741782606,
+    "p50_ms": 15.911,
+    "p99_ms": 33.881,
+    "hits": 19509,
+    "misses": 11211,
+    "transfers": 509,
+    "matches_reference": false,
+    "different_predictions": [
+      1,
+      1,
+      1
+    ]
+  },
+  "threads-20-mapped-gpu": {
+    "tok_s": 48.0162,
+    "wall_s": 3.9916801638901234,
+    "p50_ms": 20.522,
+    "p99_ms": 36.811,
+    "hits": 23376,
+    "misses": 7344,
+    "transfers": 7344,
+    "matches_reference": false,
+    "different_predictions": [
+      1,
+      1,
+      1
+    ]
+  },
+  "threads-20-mapped-half-transfer": {
+    "tok_s": 60.8998,
+    "wall_s": 3.5824615908786654,
+    "p50_ms": 16.013,
+    "p99_ms": 33.67,
+    "hits": 22332,
+    "misses": 8388,
+    "transfers": 1737,
+    "matches_reference": false,
+    "different_predictions": [
+      2,
+      2,
+      2
+    ]
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "serial": {
+    "tok_s": 12.085396336657135,
+    "wall_s": 10.72876788303256,
+    "plan_ms": 59.989999999999995,
+    "pool_run_ms": 14.2685,
+    "transfers": 16927.0,
+    "matches_serial": true
+  },
+  "parallel": {
+    "tok_s": 22.893944183616647,
+    "wall_s": 7.055316760030109,
+    "plan_ms": 17.561999999999998,
+    "pool_run_ms": 14.501000000000001,
+    "transfers": 16927.0,
+    "matches_serial": true
+  },
+  "resident": {
+    "tok_s": 31.617585367459746,
+    "wall_s": 33.90728083002614,
+    "plan_ms": 0.8875,
+    "pool_run_ms": 21.7875,
+    "transfers": 16927.0,
+    "matches_serial": true
+  }
+}

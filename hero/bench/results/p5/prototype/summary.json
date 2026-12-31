@@ -1,0 +1,33 @@
+{
+  "3300": {
+    "budget_unit": "experts",
+    "runs": 6,
+    "layers_per_step": 48,
+    "steps": 1536,
+    "generated_tokens": 1536,
+    "requested_tokens": 1536,
+    "layers": 73728,
+    "hits": 517223,
+    "misses": 220057,
+    "transfers": 134529,
+    "transfer_bytes": 192583168000,
+    "avoided_bytes": 122910131200,
+    "pred_cpu_us": 11710322.704000121,
+    "pred_gpu_us": 13109277.332999796,
+    "pred_layer_us": 14365311.281000227,
+    "verified_dispatches": 73728,
+    "all_gpu": 0,
+    "split": 52923,
+    "all_cpu": 13208,
+    "layers_with_misses": 66131,
+    "layers_without_misses": 7597,
+    "share_pct": {
+      "all_gpu": 0.0,
+      "split": 80.02752113229802,
+      "all_cpu": 19.972478867701984
+    },
+    "activated_experts": 737280,
+    "cpu_experts": 85528,
+    "gpu_experts": 651752
+  }
+}

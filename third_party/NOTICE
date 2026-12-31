@@ -1,0 +1,127 @@
+Third-party code attributions
+
+tools/quantscope.py
+-------------------
+
+SPDX-License-Identifier: MIT OR Apache-2.0
+From https://github.com/1872183316/quantscope (commit bfdf205)
+
+ggml and llama.cpp
+------------------
+
+These files incorporate code from llama.cpp at the revision in
+third_party/ggml/VERSION.txt or implement the corresponding ggml operations.
+
+include/hero/hip_compat/intrinsics.hpp
+include/hero/kernels/dequant_bf16.hpp
+include/hero/kernels/iq_kernels.hpp
+include/hero/kernels/rope_scaling.hpp
+include/hero/platform/hip_compat/hero_hip.h
+include/hero/prefill/moe_mmq.hpp
+src/kernels/bf16_bits_test.cpp
+src/kernels/cpu/expert.cpp
+src/kernels/cuda/dequant_bf16.cu
+src/kernels/cuda/iq_kernels.cu
+src/kernels/cuda/native_bf16.cu
+src/kernels/cuda/native_flash_attn.cu
+src/kernels/cuda/native_gdn.cu
+src/kernels/cuda/native_gdn_preprocess.cu
+src/kernels/cuda/native_gr_norm.cu
+src/kernels/cuda/native_gr_postops.cu
+src/kernels/cuda/native_mmvq.cu
+src/kernels/cuda/native_moe.cu
+src/kernels/cuda/native_ple_postops.cu
+src/kernels/cuda/native_qsa.cu
+src/kernels/cuda/native_qsa_indexer.cu
+src/kernels/cuda/native_qsa_score.cu
+src/kernels/cuda/native_rope.cu
+src/kernels/cuda/native_router.cu
+src/prefill/moe_mmq.cu
+src/prefill/moe_mmq_tab.cuh
+third_party/ggml/ggml-common.h
+
+The trellis code in third_party/ggml/ggml-common-tq.h and
+third_party/ggml-tq/{tq.cuh,tq-mmq-tiles.cuh} is adapted from
+agentionai/llama.cpp, including the MMQ tile loader by Laurent Zuijdwijk.
+The codebook tables come from revision 073bc9e68.
+
+MIT License
+
+Copyright (c) 2023-2026 The ggml authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+gufo
+----
+
+src/prefill/moe_f16_common.cuh and src/prefill/moe_f16_kq.cu adapt
+RoutedF16GEMMKernel and its helpers from gufo revision 97b8645f,
+src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp.
+
+MIT License
+
+Copyright (c) 2026 gufo contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Additional credits
+------------------
+
+* src/kernels/cuda/iq_kernels.cu includes patches 29 and 30 from
+  shinbunbun/llama-cpp-p100-patches (MIT).
+* src/kernels/cpu/kq_avx1.cpp uses the AVX1 implementation from
+  rwkeyes' HERO_Dirigo fork (MIT).
+* The GGUF split helpers, prefill operations, IQ dot products and parity
+  checks draw on eddoursul/HERO (MIT), including revisions 8029fa9,
+  2acfac4 and f8de703, and gopinath87607's split validation in PR 255.
+* include/hero/core/dma_batch.hpp uses midhatn's work in PR 807.
+* tests/hip/prefill_native_batch.cpp incorporates q8atnight/HERO PR 108.
+* src/kernels/cuda/sampler.cu draws on llama.cpp-lab PRs 26 and 30.
+
+Web interface and chat template
+-------------------------------
+
+* The Monitor tab uses code-martin's dashboard idea from PR 22.
+* Chat history incorporates Scotty-Hudson's saved chats and tests from
+  PR 1787, uppet's editing workflow from PR 2615 and the rewind proposal
+  from xvcezrqpbxtpzblrt in issue 3823.
+* The model controls draw on sakuumomo's work in PR 3550.
+* The HTML and SVG previews draw on thoives' work in PR 1628.
+* Math rendering incorporates CC-David-CC's work from PRs 2972 and 2974.
+  See serve/web/vendor/katex/LICENSE and PROVENANCE.json for KaTeX.
+* The UI tokens derive from the Gainsty design system. The Outfit font
+  is covered by the SIL Open Font License in serve/web/fonts/OFL.txt.
+* serve/chat_template.jinja incorporates Unsloth's changes for developer
+  messages, merged system messages and tool calls.

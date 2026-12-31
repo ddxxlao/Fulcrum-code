@@ -1,0 +1,42 @@
+{
+  "lfu": {
+    "tok_s": 29.512127639952045,
+    "wall_s": 6.447294114041142,
+    "plan_ms": 12.171,
+    "pool_run_ms": 11.441,
+    "transfers": 11398,
+    "hits": 13485,
+    "transfer_bytes": 16365644800,
+    "matches_ranked": true
+  },
+  "lfu-stream": {
+    "tok_s": 22.662889518413596,
+    "wall_s": 7.123961822944693,
+    "plan_ms": 20.892,
+    "pool_run_ms": 14.33,
+    "transfers": 11398,
+    "hits": 13485,
+    "transfer_bytes": 16365644800,
+    "matches_ranked": true
+  },
+  "ranked": {
+    "tok_s": 22.972002871500358,
+    "wall_s": 7.069147670059465,
+    "plan_ms": 17.486,
+    "pool_run_ms": 14.393,
+    "transfers": 16927,
+    "hits": 5603,
+    "transfer_bytes": 24356044800,
+    "matches_ranked": true
+  },
+  "stream": {
+    "tok_s": 16.702769005924264,
+    "wall_s": 8.112147602019832,
+    "plan_ms": 30.566,
+    "pool_run_ms": 19.518,
+    "transfers": 16927,
+    "hits": 5603,
+    "transfer_bytes": 24356044800,
+    "matches_ranked": true
+  }
+}

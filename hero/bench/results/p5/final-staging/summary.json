@@ -1,0 +1,18 @@
+{
+  "serial": {
+    "tok_s": 15.213463915565274,
+    "wall_s": 8.492425065953285,
+    "plan_ms": 41.446,
+    "pool_run_ms": 13.818,
+    "transfers": 16927,
+    "matches_serial": true
+  },
+  "parallel": {
+    "tok_s": 22.988505747126435,
+    "wall_s": 7.068712092004716,
+    "plan_ms": 17.517,
+    "pool_run_ms": 14.406,
+    "transfers": 16927,
+    "matches_serial": true
+  }
+}

@@ -1,0 +1,42 @@
+{
+  "cpu-misses": {
+    "tok_s": 20.90205428002221,
+    "wall_s": 7.355617664987221,
+    "plan_ms": 0.038,
+    "pool_run_ms": 38.573,
+    "transfers": 0,
+    "matches_serial": true
+  },
+  "parallel": {
+    "tok_s": 23.03152439902116,
+    "wall_s": 7.094766668044031,
+    "plan_ms": 17.474,
+    "pool_run_ms": 14.37,
+    "transfers": 16927,
+    "matches_serial": true
+  },
+  "serial": {
+    "tok_s": 15.17990559996205,
+    "wall_s": 8.53951068490278,
+    "plan_ms": 41.471,
+    "pool_run_ms": 13.87,
+    "transfers": 16927,
+    "matches_serial": true
+  },
+  "adjusted": {
+    "tok_s": 23.737111490245532,
+    "wall_s": 6.990128714940511,
+    "plan_ms": 12.839,
+    "pool_run_ms": 21.103,
+    "transfers": 12658,
+    "matches_serial": true
+  },
+  "resident": {
+    "tok_s": 33.14516546688073,
+    "wall_s": 32.3662373960251,
+    "plan_ms": 0.696,
+    "pool_run_ms": 20.001,
+    "transfers": 16941,
+    "matches_serial": false
+  }
+}

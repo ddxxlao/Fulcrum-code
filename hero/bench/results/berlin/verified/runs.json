@@ -1,0 +1,302 @@
+[
+  {
+    "arm": "threads-20-mapped-gpu",
+    "rep": 1,
+    "profile": [
+      1000000,
+      1,
+      1,
+      1,
+      1
+    ],
+    "wall_s": 4.128057691268623,
+    "decode_ms": 1999.112,
+    "tok_s": 47.5211,
+    "p50_ms": 20.697,
+    "p99_ms": 36.274,
+    "sha256": "c511aec1fb9a7dcb82764b1b6b8e0336c6f36b512a905ed5c4b5c6b23f206a54",
+    "hits": 23334,
+    "misses": 7386,
+    "transfers": 7386
+  },
+  {
+    "arm": "threads-20-mapped-half-transfer",
+    "rep": 1,
+    "profile": [
+      66.796,
+      15.76,
+      57.9545,
+      1,
+      1
+    ],
+    "wall_s": 3.6507668448612094,
+    "decode_ms": 1591.338,
+    "tok_s": 59.6982,
+    "p50_ms": 16.314,
+    "p99_ms": 33.857,
+    "sha256": "f4a364026d80d4529a12a8d1d62af215a0f2153ef774fbd8fc09165091b4d3b5",
+    "hits": 21608,
+    "misses": 9112,
+    "transfers": 2082
+  },
+  {
+    "arm": "threads-20-mapped-double-transfer",
+    "rep": 1,
+    "profile": [
+      66.796,
+      15.76,
+      231.818,
+      1,
+      1
+    ],
+    "wall_s": 3.562439138069749,
+    "decode_ms": 1516.837,
+    "tok_s": 62.6303,
+    "p50_ms": 15.672,
+    "p99_ms": 32.41,
+    "sha256": "2c5d2193b2059d697ae54adbb865958e2c75eb2f8ffd89f64dc91014f167c0c6",
+    "hits": 19605,
+    "misses": 11115,
+    "transfers": 490
+  },
+  {
+    "arm": "threads-20-mapped-calibrated",
+    "rep": 1,
+    "profile": [
+      66.796,
+      15.76,
+      115.909,
+      1,
+      1
+    ],
+    "wall_s": 3.555816824082285,
+    "decode_ms": 1540.105,
+    "tok_s": 61.6841,
+    "p50_ms": 15.696,
+    "p99_ms": 42.119,
+    "sha256": "f4d1bbb414242317603be2b3aed689d423925ccff4b88440909ad4e7cb4461c5",
+    "hits": 21059,
+    "misses": 9661,
+    "transfers": 931
+  },
+  {
+    "arm": "threads-20-mapped-cpu",
+    "rep": 1,
+    "profile": [
+      1,
+      1,
+      1000000,
+      1,
+      1
+    ],
+    "wall_s": 3.591310878749937,
+    "decode_ms": 1549.836,
+    "tok_s": 61.2968,
+    "p50_ms": 16.159,
+    "p99_ms": 33.153,
+    "sha256": "f4a364026d80d4529a12a8d1d62af215a0f2153ef774fbd8fc09165091b4d3b5",
+    "hits": 15792,
+    "misses": 14928,
+    "transfers": 0
+  },
+  {
+    "arm": "threads-20-mapped-gpu",
+    "rep": 2,
+    "profile": [
+      1000000,
+      1,
+      1,
+      1,
+      1
+    ],
+    "wall_s": 4.077903647907078,
+    "decode_ms": 2013.338,
+    "tok_s": 47.1853,
+    "p50_ms": 20.936,
+    "p99_ms": 37.715,
+    "sha256": "c511aec1fb9a7dcb82764b1b6b8e0336c6f36b512a905ed5c4b5c6b23f206a54",
+    "hits": 23334,
+    "misses": 7386,
+    "transfers": 7386
+  },
+  {
+    "arm": "threads-20-mapped-double-transfer",
+    "rep": 2,
+    "profile": [
+      66.796,
+      15.76,
+      231.818,
+      1,
+      1
+    ],
+    "wall_s": 3.5898289210163057,
+    "decode_ms": 1503.788,
+    "tok_s": 63.1738,
+    "p50_ms": 15.463,
+    "p99_ms": 33.754,
+    "sha256": "2c5d2193b2059d697ae54adbb865958e2c75eb2f8ffd89f64dc91014f167c0c6",
+    "hits": 19605,
+    "misses": 11115,
+    "transfers": 490
+  },
+  {
+    "arm": "threads-20-mapped-half-transfer",
+    "rep": 2,
+    "profile": [
+      66.796,
+      15.76,
+      57.9545,
+      1,
+      1
+    ],
+    "wall_s": 3.6813993086107075,
+    "decode_ms": 1588.873,
+    "tok_s": 59.7908,
+    "p50_ms": 16.352,
+    "p99_ms": 34.547,
+    "sha256": "f4a364026d80d4529a12a8d1d62af215a0f2153ef774fbd8fc09165091b4d3b5",
+    "hits": 21608,
+    "misses": 9112,
+    "transfers": 2082
+  },
+  {
+    "arm": "threads-20-mapped-cpu",
+    "rep": 2,
+    "profile": [
+      1,
+      1,
+      1000000,
+      1,
+      1
+    ],
+    "wall_s": 3.6339227412827313,
+    "decode_ms": 1531.911,
+    "tok_s": 62.014,
+    "p50_ms": 15.97,
+    "p99_ms": 32.217,
+    "sha256": "f4a364026d80d4529a12a8d1d62af215a0f2153ef774fbd8fc09165091b4d3b5",
+    "hits": 15792,
+    "misses": 14928,
+    "transfers": 0
+  },
+  {
+    "arm": "threads-20-mapped-calibrated",
+    "rep": 2,
+    "profile": [
+      66.796,
+      15.76,
+      115.909,
+      1,
+      1
+    ],
+    "wall_s": 3.52874988084659,
+    "decode_ms": 1496.402,
+    "tok_s": 63.4856,
+    "p50_ms": 15.396,
+    "p99_ms": 32.458,
+    "sha256": "f4d1bbb414242317603be2b3aed689d423925ccff4b88440909ad4e7cb4461c5",
+    "hits": 21059,
+    "misses": 9661,
+    "transfers": 931
+  },
+  {
+    "arm": "threads-20-mapped-half-transfer",
+    "rep": 3,
+    "profile": [
+      66.796,
+      15.76,
+      57.9545,
+      1,
+      1
+    ],
+    "wall_s": 3.6717871110886335,
+    "decode_ms": 1597.271,
+    "tok_s": 59.4764,
+    "p50_ms": 16.381,
+    "p99_ms": 34.952,
+    "sha256": "f4a364026d80d4529a12a8d1d62af215a0f2153ef774fbd8fc09165091b4d3b5",
+    "hits": 21608,
+    "misses": 9112,
+    "transfers": 2082
+  },
+  {
+    "arm": "threads-20-mapped-cpu",
+    "rep": 3,
+    "profile": [
+      1,
+      1,
+      1000000,
+      1,
+      1
+    ],
+    "wall_s": 3.6573793492279947,
+    "decode_ms": 1554.22,
+    "tok_s": 61.1239,
+    "p50_ms": 16.178,
+    "p99_ms": 31.204,
+    "sha256": "f4a364026d80d4529a12a8d1d62af215a0f2153ef774fbd8fc09165091b4d3b5",
+    "hits": 15792,
+    "misses": 14928,
+    "transfers": 0
+  },
+  {
+    "arm": "threads-20-mapped-calibrated",
+    "rep": 3,
+    "profile": [
+      66.796,
+      15.76,
+      115.909,
+      1,
+      1
+    ],
+    "wall_s": 3.6547002610750496,
+    "decode_ms": 1554.496,
+    "tok_s": 61.113,
+    "p50_ms": 15.944,
+    "p99_ms": 35.508,
+    "sha256": "f4d1bbb414242317603be2b3aed689d423925ccff4b88440909ad4e7cb4461c5",
+    "hits": 21059,
+    "misses": 9661,
+    "transfers": 931
+  },
+  {
+    "arm": "threads-20-mapped-gpu",
+    "rep": 3,
+    "profile": [
+      1000000,
+      1,
+      1,
+      1,
+      1
+    ],
+    "wall_s": 4.022165613248944,
+    "decode_ms": 1997.686,
+    "tok_s": 47.555,
+    "p50_ms": 20.721,
+    "p99_ms": 36.834,
+    "sha256": "c511aec1fb9a7dcb82764b1b6b8e0336c6f36b512a905ed5c4b5c6b23f206a54",
+    "hits": 23334,
+    "misses": 7386,
+    "transfers": 7386
+  },
+  {
+    "arm": "threads-20-mapped-double-transfer",
+    "rep": 3,
+    "profile": [
+      66.796,
+      15.76,
+      231.818,
+      1,
+      1
+    ],
+    "wall_s": 3.575714933220297,
+    "decode_ms": 1543.455,
+    "tok_s": 61.5502,
+    "p50_ms": 15.901,
+    "p99_ms": 34.47,
+    "sha256": "2c5d2193b2059d697ae54adbb865958e2c75eb2f8ffd89f64dc91014f167c0c6",
+    "hits": 19605,
+    "misses": 11115,
+    "transfers": 490
+  }
+]
