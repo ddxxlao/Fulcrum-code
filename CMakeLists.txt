@@ -499,6 +499,8 @@ if(HERO_ENABLE_CUDA OR HERO_ENABLE_HIP)
   endif()
 
   add_library(hero_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp
+    src/core/expert_arena.cpp src/core/expert_complement.cpp src/core/expert_direct.cpp
+    src/core/expert_exchange.cpp src/core/expert_memory.cpp src/core/expert_staging.cpp
     src/core/expert_dispatch.cpp src/core/expert_lookahead.cpp src/core/remote_experts.cpp
     src/core/remote_expert_opt.cu
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp

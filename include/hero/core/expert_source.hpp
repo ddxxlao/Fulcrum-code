@@ -60,6 +60,7 @@ struct HostMemory {
     uint64_t commit = ~uint64_t{0};
 };
 
+bool available_memory_bytes(uint64_t& bytes, uint64_t* commit = nullptr);
 bool host_available_memory(HostMemory& m, const std::string& meminfo = "/proc/meminfo",
                            const std::string& self_cgroup = "/proc/self/cgroup",
                            const std::string& cgroup_root = "/sys/fs/cgroup");
