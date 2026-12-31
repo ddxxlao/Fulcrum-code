@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 from serve.structured import extract_json, validated_json
 
 if TYPE_CHECKING:
-    from serve.server import Service
+    from serve.service import Service
 
 
 class ByteTokenizer:

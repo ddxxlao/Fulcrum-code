@@ -7,6 +7,21 @@ from serve.admission import Admission, QueueCancelled, QueueWaitExpired, inferen
 from serve.protocol import StopMatcher
 
 
+class EngineStartupTest(unittest.TestCase):
+    def test_timeout_is_per_engine_and_survives_lazy_start(self):
+        from serve.native_engine import ENGINE_READY_S, EngineStartup, HEROEngine, engine_ready_timeout
+
+        startup = EngineStartup(engine_ready_timeout({"engine_ready_s": 7}), True)
+        first = HEROEngine("hero", [], lazy=True, startup=startup)
+        other = HEROEngine("hero", [], lazy=True)
+        self.assertEqual(first.spawn[-1], EngineStartup(7, True))
+        self.assertEqual(other.spawn[-1], EngineStartup(ENGINE_READY_S, False))
+        self.assertEqual(engine_ready_timeout({}), ENGINE_READY_S)
+        for invalid in (False, 0, -1, "7"):
+            with self.assertRaises(ValueError):
+                engine_ready_timeout({"engine_ready_s": invalid})
+
+
 class AdmissionTest(unittest.TestCase):
     def test_drain_blocks_new_work_and_waits_for_last_release(self):
         gate = Admission(threading.Lock())

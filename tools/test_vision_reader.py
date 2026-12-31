@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from hero_control import vision_reader as VR
-import serve.server as server
+from serve import vision as vision_module
 
 
 def folder(*names: str) -> Path:
@@ -176,9 +176,9 @@ class FakeProc:
         return None
 
 
-def make_vision(cfg: dict) -> "server.Vision":
-    with mock.patch.object(server.Vision, "work_dir", staticmethod(lambda: Path(tempfile.gettempdir()))):
-        return server.Vision(cfg, lazy=True)
+def make_vision(cfg: dict) -> "vision_module.Vision":
+    with mock.patch.object(vision_module.Vision, "work_dir", staticmethod(lambda: Path(tempfile.gettempdir()))):
+        return vision_module.Vision(cfg, lazy=True)
 
 
 class Fallback(unittest.TestCase):
@@ -198,7 +198,7 @@ class Fallback(unittest.TestCase):
 
         v = make_vision(cfg or self.CFG)
         out = io.StringIO()
-        with mock.patch.object(server, "popen", popen), mock.patch("builtins.print", lambda *a, **k: out.write(" ".join(map(str, a)) + "\n")):
+        with mock.patch.object(vision_module, "popen", popen), mock.patch("builtins.print", lambda *a, **k: out.write(" ".join(map(str, a)) + "\n")):
             err = None
             try:
                 v._start()
@@ -242,7 +242,7 @@ class Fallback(unittest.TestCase):
     def test_restart_after_a_fallback_stays_on_the_cpu_reader(self):
         v, started, log, err = self.run_start({"hero-vision-hip": "ERR nope\n", "hero-vision": "READY 2048\n"})
         started.clear()
-        with mock.patch.object(server, "popen", lambda what, args, **kw: started.append(args) or FakeProc("READY 2048\n")):
+        with mock.patch.object(vision_module, "popen", lambda what, args, **kw: started.append(args) or FakeProc("READY 2048\n")):
             v.restart()
         self.assertEqual([Path(a[0]).name for a in started], ["hero-vision"])
 

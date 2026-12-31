@@ -340,7 +340,7 @@ class ReplicaEngine:
             threading.Thread(target=run, daemon=True).start()
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
-        from serve.server import EngineDied, EngineNonFinite
+        from serve.native_engine import EngineDied, EngineNonFinite
         k = self.route(ids)
         if k < 0:
             raise EngineDied("no replica is running; this request was not sent")

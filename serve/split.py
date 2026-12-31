@@ -335,7 +335,7 @@ class SplitEngine:
         return box.get("r")
 
     def _hand_over(self, ids, cancel, rec: dict):
-        from serve.server import EngineDied, SessionRefused
+        from serve.native_engine import EngineDied, SessionRefused
         P, D = self.prefill, self.decode
         n = len(ids)
         self.__dict__["seq"] += 1
