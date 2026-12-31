@@ -6,9 +6,8 @@
 #endif
 #include "hero/prefill/warm_policy.hpp"
 #include <atomic>
-#if defined(__cpp_lib_atomic_wait)
-#define HERO_ATOMIC_WAIT 1
-#endif
+#include "stager.hpp"
+#include "workers.hpp"
 #include "mmq_resident_sort.hpp"
 #include "wmma_gemm.h"
 #include "hero/core/mtp.hpp"
@@ -184,23 +183,6 @@ inline bool stream_ahead_enabled() {
     return on;
 }
 
-inline bool force_pageable() {
-    static const bool v = [] { const char* e = std::getenv("HERO_TEST_PAGEABLE"); return e != nullptr && e[0] == '1'; }();
-    return v;
-}
-
-inline bool stager_sleep() {
-    static const bool v = [] {
-        const char* e = std::getenv("HERO_STAGER_SLEEP");
-        if (e != nullptr && e[0] != '\0') return e[0] != '0';
-#if defined(_WIN32)
-        return false;
-#else
-        return true;
-#endif
-    }();
-    return v;
-}
 constexpr int RING_MAX = 1024;
 
 constexpr int64_t kStreamAllMinDefault = 1024;
@@ -329,48 +311,6 @@ static bool handoff_pipe_worker() {
     static const bool v = [] { const char* e = std::getenv("HERO_HANDOFF_PIPE_WORKER"); return !e || std::atoi(e) != 0; }();
     return handoff_pipe_pieces() > 0 && v;
 }
-struct HandWorker {
-    std::mutex mu;
-    std::condition_variable cv;
-    std::deque<std::packaged_task<bool()>> jobs;
-    bool stop = false;
-    std::thread th;
-    HandWorker() {
-        th = std::thread([this] {
-            hero::platform::name_this_thread("hero-hand");
-            hero::aux_cpus::pin_current_thread();
-            for (;;) {
-                std::packaged_task<bool()> job;
-                {
-                    std::unique_lock<std::mutex> lk(mu);
-                    cv.wait(lk, [this] { return stop || !jobs.empty(); });
-                    if (jobs.empty()) return;
-                    job = std::move(jobs.front());
-                    jobs.pop_front();
-                }
-                job();
-            }
-        });
-    }
-    std::future<bool> submit(std::packaged_task<bool()> job) {
-        std::future<bool> f = job.get_future();
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            jobs.push_back(std::move(job));
-        }
-        cv.notify_one();
-        return f;
-    }
-    ~HandWorker() {
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            stop = true;
-        }
-        cv.notify_one();
-        if (th.joinable()) th.join();
-    }
-};
-
 static int64_t pf_switch_min_t() {
 
     static const int64_t v = [] { const char* e = std::getenv("HERO_PF_SWITCH_MIN_T"); return e ? (int64_t) std::atoll(e) : (int64_t) 0; }();
@@ -460,187 +400,6 @@ struct Alloc {
 };
 
 }
-
-struct Stager {
-
-    int kRing = 16;
-
-    static constexpr int kMaxBatch = 32;
-    int batch = 1;
-
-    struct Job { const uint8_t* src; size_t bytes; core::ExpertSource* from = nullptr; int32_t l = 0, e = 0; };
-    std::vector<uint8_t*> buf;
-    std::vector<char> pinned;
-    std::vector<std::vector<uint8_t>> pageable;
-    std::vector<cudaEvent_t> dma_done;
-    std::vector<Job> jobs;
-    std::unique_ptr<std::atomic<int>[]> ready;
-
-    std::unique_ptr<std::atomic<char>[]> skipped;
-    size_t ready_cap = 0;
-
-    std::atomic<uint64_t> head{0};
-    std::atomic<int> issued{0}, active{0};
-    uint32_t gen = 0;
-    bool quit = false;
-    std::mutex mu;
-    std::condition_variable cv;
-    std::vector<std::thread> threads;
-    int device = 0;
-
-    bool init(size_t blob_bytes, int nthreads) {
-        if (const char* v = std::getenv("HERO_STAGER_RING")) kRing = std::clamp(std::atoi(v), 2, 256);
-        buf.assign((size_t) kRing, nullptr);
-        pinned.assign((size_t) kRing, 0);
-        dma_done.assign((size_t) kRing, nullptr);
-        pageable.resize(kRing);
-        for (int i = 0; i < kRing; ++i) {
-            pinned[i] = !force_pageable() && cudaHostAlloc((void**) &buf[i], blob_bytes, cudaHostAllocDefault) == cudaSuccess;
-            if (!pinned[i]) {
-                cudaGetLastError();
-                pageable[(size_t) i].resize(blob_bytes);
-                buf[i] = pageable[(size_t) i].data();
-            }
-            if (cudaEventCreateWithFlags(&dma_done[i], stager_sleep() ? (cudaEventDisableTiming | cudaEventBlockingSync)
-                                                                      : cudaEventDisableTiming) != cudaSuccess) return false;
-        }
-        cudaGetDevice(&device);
-        for (int t = 0; t < nthreads; ++t)
-            threads.emplace_back([this] {
-
-                hero::platform::name_this_thread("hero-stage");
-                static const bool keep = [] { const char* v = std::getenv("HERO_AUX_STAGER"); return v != nullptr && std::atoi(v) == 0; }();
-                if (keep) hero::aux_cpus::note_owned_thread();
-                else hero::aux_cpus::pin_current_thread();
-                work();
-            });
-        return true;
-    }
-    ~Stager() {
-        finish();
-        { std::lock_guard<std::mutex> lk(mu); quit = true; }
-        cv.notify_all();
-        for (auto& t : threads) t.join();
-        for (int i = 0; i < kRing; ++i) {
-            if (dma_done[i]) cudaEventDestroy(dma_done[i]);
-            if (buf[i] && pinned[i]) cudaFreeHost(buf[i]);
-        }
-    }
-    void work() {
-        cudaSetDevice(device);
-        uint32_t seen = 0;
-        for (;;) {
-            {
-                std::unique_lock<std::mutex> lk(mu);
-                cv.wait(lk, [&] { return quit || gen != seen; });
-                if (quit) return;
-                seen = gen;
-            }
-            for (;;) {
-                active.fetch_add(1, std::memory_order_acq_rel);
-
-                int k = 1;
-                const int j = claim(seen, batch, k);
-                if (j < 0) { active.fetch_sub(1, std::memory_order_acq_rel); break; }
-                for (int i = j; i < j + k; ++i) {
-
-                    if (i >= kRing) {
-#if defined(HERO_ATOMIC_WAIT)
-                        if (stager_sleep())
-                            for (int x; (x = issued.load(std::memory_order_acquire)) <= i - kRing;) issued.wait(x);
-                        else
-#endif
-                            while (issued.load(std::memory_order_acquire) <= i - kRing) std::this_thread::yield();
-
-                        while (!ready[(size_t) (i - kRing)].load(std::memory_order_acquire)) std::this_thread::yield();
-                    }
-
-                    cudaEventSynchronize(dma_done[i % kRing]);
-                }
-                int32_t rl[kMaxBatch], re[kMaxBatch];
-                uint8_t* rd[kMaxBatch];
-                size_t nr = 0;
-                core::ExpertSource* from = nullptr;
-                for (int i = j; i < j + k; ++i) {
-                    if (skipped[(size_t) i].load(std::memory_order_acquire)) continue;
-                    const Job& jb = jobs[(size_t) i];
-                    if (jb.from == nullptr) { std::memcpy(buf[i % kRing], jb.src, jb.bytes); continue; }
-                    from = jb.from;
-                    rl[nr] = jb.l; re[nr] = jb.e; rd[nr] = buf[i % kRing]; ++nr;
-                }
-                if (nr > 0 && !from->copy_blobs(rl, re, rd, nr)) {
-                    std::fprintf(stderr, "prefill: the expert source could not copy experts %d.. of layer %d\n", re[0], rl[0]);
-                    std::abort();
-                }
-                for (int i = j; i < j + k; ++i) ready[(size_t) i].store(1, std::memory_order_release);
-                active.fetch_sub(1, std::memory_order_acq_rel);
-            }
-        }
-    }
-    int claim(uint32_t g, int want, int& k) {
-        uint64_t cur = head.load(std::memory_order_acquire);
-        for (;;) {
-            if ((uint32_t) (cur >> 32) != g) return -1;
-            const int n = (int) ((cur >> 16) & 0xffff), j = (int) (cur & 0xffff);
-            if (j >= n) return -1;
-            k = std::min(want, n - j);
-            if (head.compare_exchange_weak(cur, cur + (uint64_t) k, std::memory_order_acq_rel, std::memory_order_acquire))
-                return j;
-        }
-    }
-
-    void start(std::vector<Job>&& js) {
-        if (js.empty()) return;
-        std::lock_guard<std::mutex> lk(mu);
-        jobs = std::move(js);
-        if (ready_cap < jobs.size()) {
-            ready_cap = jobs.size() * 2;
-            ready.reset(new std::atomic<int>[ready_cap]);
-            skipped.reset(new std::atomic<char>[ready_cap]);
-        }
-        for (size_t i = 0; i < jobs.size(); ++i) {
-            ready[i].store(0, std::memory_order_relaxed);
-            skipped[i].store(0, std::memory_order_relaxed);
-        }
-        issued.store(0);
-        ++gen;
-        head.store((uint64_t) gen << 32 | (uint64_t) jobs.size() << 16, std::memory_order_release);
-        cv.notify_all();
-    }
-
-    void skip(int j) { skipped[(size_t) j].store(1, std::memory_order_release); }
-
-    void pass(int j) {
-        if (issued.load(std::memory_order_relaxed) < j) {
-            issued.store(j, std::memory_order_release);
-#if defined(HERO_ATOMIC_WAIT)
-            issued.notify_all();
-#endif
-        }
-    }
-
-    const uint8_t* wait(int j) {
-        while (!ready[(size_t) j].load(std::memory_order_acquire)) std::this_thread::yield();
-        return buf[j % kRing];
-    }
-
-    void issued_one(int j, cudaStream_t copy) {
-        cudaEventRecord(dma_done[j % kRing], copy);
-        issued.store(j + 1, std::memory_order_release);
-#if defined(HERO_ATOMIC_WAIT)
-        issued.notify_all();
-#endif
-    }
-
-    void finish() {
-        head.store((uint64_t) gen << 32, std::memory_order_release);
-        issued.store(1 << 30, std::memory_order_release);
-#if defined(HERO_ATOMIC_WAIT)
-        issued.notify_all();
-#endif
-        while (active.load(std::memory_order_acquire) != 0) std::this_thread::yield();
-    }
-};
 
 struct PeerPrefill {
     core::PeerExperts* peer = nullptr;
@@ -747,91 +506,6 @@ struct PeerPrefill {
         if (host_x16) cudaFreeHost(host_x16);
         if (host_sum16) cudaFreeHost(host_sum16);
         if (host_adds) cudaFreeHost(host_adds);
-    }
-};
-
-struct PinnedUpload {
-    int32_t* p = nullptr;
-    size_t n = 0;
-    cudaEvent_t ev = nullptr;
-    void init(size_t count) {
-        if (p || force_pageable()) return;
-        if (cudaHostAlloc((void**) &p, count * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
-            cudaGetLastError();
-            p = nullptr;
-            return;
-        }
-        n = count;
-        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
-            cudaGetLastError();
-            cudaFreeHost(p);
-            p = nullptr;
-            n = 0;
-            ev = nullptr;
-        }
-    }
-    bool upload(void* dst, const int32_t* src, size_t count, cudaStream_t s) {
-        const size_t bytes = count * sizeof(int32_t);
-        if (!p || count > n) return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, s) == cudaSuccess;
-        if (cudaEventSynchronize(ev) != cudaSuccess) return false;
-        std::memcpy(p, src, bytes);
-        return cudaMemcpyAsync(dst, p, bytes, cudaMemcpyHostToDevice, s) == cudaSuccess && cudaEventRecord(ev, s) == cudaSuccess;
-    }
-    void release() {
-        if (ev) cudaEventDestroy(ev);
-        if (p) cudaFreeHost(p);
-        p = nullptr;
-        ev = nullptr;
-        n = 0;
-    }
-};
-
-struct PrefillWarmer {
-    core::ExpertSource* src = nullptr;
-    struct Job { int64_t layer; std::vector<int64_t> experts; };
-    std::vector<Job> queue;
-    bool quit = false;
-    std::mutex mu;
-    std::condition_variable cv;
-    std::thread thread;
-    std::atomic<int64_t> warmed{0}, dropped{0};
-
-    explicit PrefillWarmer(core::ExpertSource* s) : src(s) {
-        thread = std::thread([this] {
-            hero::aux_cpus::pin_current_thread();
-            for (;;) {
-                Job j;
-                {
-                    std::unique_lock<std::mutex> lk(mu);
-                    cv.wait(lk, [&] { return quit || !queue.empty(); });
-                    if (quit) return;
-                    j = std::move(queue.front());
-                    queue.erase(queue.begin());
-                }
-                src->warm(j.layer, j.experts.data(), (int64_t) j.experts.size());
-                warmed.fetch_add((int64_t) j.experts.size(), std::memory_order_relaxed);
-            }
-        });
-    }
-    ~PrefillWarmer() {
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            quit = true;
-        }
-        cv.notify_all();
-        if (thread.joinable()) thread.join();
-    }
-    void submit(int64_t layer, std::vector<int64_t> experts) {
-        if (experts.empty()) return;
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            while (queue.size() >= 4) {
-                dropped.fetch_add((int64_t) queue.front().experts.size(), std::memory_order_relaxed);
-                queue.erase(queue.begin());
-            }
-            queue.push_back({layer, std::move(experts)});
-        }
-        cv.notify_one();
     }
 };
 
@@ -1427,15 +1101,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             }
         }
         const int threads = stv ? std::clamp(std::atoi(stv), 1, 32) : files ? 32 : std::max(2, std::min(4, hw / 4));
-        if (files && std::getenv("HERO_STAGER_RING") == nullptr) m.stager->kRing = 4 * threads;
-
-        {
-            const char* bv = std::getenv("HERO_STAGER_BATCH");
-            const int want = bv ? std::atoi(bv) : files ? 8 : 1;
-            m.stager->batch = std::clamp(want, 1, Stager::kMaxBatch);
-        }
-        if (!m.stager->init((size_t) MAXBLOB(), threads)) ok = false;
-        m.stager->batch = std::min(m.stager->batch, m.stager->kRing);
+        if (!m.stager->init((size_t) MAXBLOB(), threads, files)) ok = false;
     }
     if (!m.warmer && src != nullptr && src->warms()) {
         const char* wv = std::getenv("HERO_PREFILL_WARM");
@@ -2842,10 +2508,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             }
             m.stager->start(std::move(js));
         }
-        struct StagerDone {
-            Stager* st;
-            ~StagerDone() { if (st) st->finish(); }
-        } chunk_stager_done{stream_all ? m.stager.get() : nullptr};
+        StagerDone chunk_stager_done{stream_all ? m.stager.get() : nullptr};
         auto issue_until = [&](size_t limit) {
             limit = std::min(limit, seq.size());
             while (issued < limit) {
@@ -5485,10 +5148,7 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
         m.stager->start(std::move(js));
         return true;
     };
-    struct StagerStop {
-        Stager* st;
-        ~StagerStop() { if (st) st->finish(); }
-    } stager_stop{m.stager.get()};
+    StagerDone stager_stop{m.stager.get()};
     int64_t lm_streamed = 0, lm_resident = 0, lm_groups = 0, lm_supers = 0, lm_groups_f16 = 0;
     uint64_t lm_bytes = 0;
     const int64_t G = m.T * K;
@@ -5544,10 +5204,7 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
             }
             m.stager->start(std::move(js));
         }
-        struct StagerDone {
-            Stager* st;
-            ~StagerDone() { if (st) st->finish(); }
-        } stager_done{m.stager.get()};
+        StagerDone stager_done{m.stager.get()};
 
         int32_t* th = lb.tab_host;
         int32_t* row_tok = th;
