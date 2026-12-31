@@ -3,6 +3,7 @@
 #include <cstdio>
 
 #include "hero/core/expert_source.hpp"
+#include "hero/core/window_progress.hpp"
 #include "hero/core/layer.hpp"
 #include "hero/core/session.hpp"
 #include "hero/kernels/sampler.hpp"
@@ -198,7 +199,7 @@ public:
     bool prestage(int T, const int32_t* tokens, int64_t pos0, const int32_t ple_prev[2], std::string& err);
 
     int service(PoolMultiFn pool, void* user, std::string& err);
-    bool in_flight() const { return fl_active_; }
+    bool in_flight() const { return window_.active(); }
 
     bool done(std::string& err);
 
@@ -273,7 +274,6 @@ private:
 
     std::atomic<bool> b_running_{false};
     std::atomic<int64_t> b_k_{0};
-    int64_t b_steps_ = 0;
     std::atomic<bool> ext_serve_{false};
 
     std::atomic<int64_t> b_last_{0};
@@ -330,9 +330,12 @@ private:
     void pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_t ple_prev[2]);
     cudaEvent_t ev_done_ = nullptr, ev_commit_ = nullptr;
     unsigned long long* prof_pin_ = nullptr;
-    bool fl_active_ = false, fl_prof_ = false, fl_ple_ = false, commit_live_ = false, pl_prestaged_ = false;
-    int fl_T_ = 0;
-    int64_t fl_k_ = 0, fl_total_ = 0;
+    WindowProgress window_;
+    bool fl_prof_ = false, fl_ple_ = false, commit_live_ = false;
+    static bool mapped(size_t bytes, void** h, void** d);
+    void advance_ple(int n_keep);
+    void publish_empty_if_needed(uint32_t want);
+    int poll_batch_layer(int64_t k, bool external, std::string& err);
     double fl_since_ms_ = 0, fl_flush_ms_ = 0, fl_launch_ms_ = 0;
     int32_t pl_prev_[2] = {-1, -1};
     std::vector<uint32_t> pl_ple_rows_;

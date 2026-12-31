@@ -66,9 +66,9 @@ public:
 
     static void set_pipe(double value);
 
-    static void set_pipe_request(double value);
+    void set_pipe_request(double value);
 
-    static double pipe_setting();
+    double pipe_setting() const;
 
     static int64_t pipe_key(double value);
 
@@ -78,7 +78,7 @@ public:
 
     void force_chunk(int64_t chunk, bool single, bool planned);
 
-    static void log_plan(int64_t n, int64_t chunk, int stages);
+    void log_plan(int64_t n, int64_t chunk, int stages) const;
 
     int64_t chain_experts_streamed() const;
 
@@ -177,8 +177,12 @@ private:
     int64_t stopped_at_ = -1;
     int64_t kva_floor_ = 0;
     bool pipe_chunked_ = false;
-    int64_t force_chunk_ = 0;
-    bool force_single_ = false, force_planned_ = false;
+    struct ChunkPlan {
+        int64_t chunk = 0;
+        bool single = false, planned = false;
+    };
+    ChunkPlan forced_;
+    double request_pipe_ = -1.0;
     bool bind_stage_helper(int64_t T);
     const float* hand_in_ = nullptr;
 

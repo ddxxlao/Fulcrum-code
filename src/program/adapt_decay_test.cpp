@@ -1,4 +1,5 @@
 #include "hero/program/adapt_decay.hpp"
+#include "hero/program/expert_swaps.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -18,6 +19,26 @@ void check(bool ok, const char* label) {
 }
 
 int main() {
+    {
+        const float heat[]{3, 0, 5, 2, 1, 2, 9, 1};
+        const int32_t slots[]{0, 1, -1, -1, 2, 3, -1, -1};
+        const auto none = [](int, int) { return false; };
+        const auto swaps = hero::program::rank_swaps(heat, slots, 4, 2, 1.5f, none);
+        check(swaps.size() == 2 && swaps[0].layer == 1 && swaps[0].gain == 8 && swaps[1].layer == 0 &&
+              swaps[1].in == 2 && swaps[1].out == 1, "rank globally and replace within a layer");
+        const auto held = [](int l, int e) { return l == 1 && e == 2; };
+        const auto one = hero::program::rank_swaps(heat, slots, 4, 1, 5, held);
+        check(one.size() == 1 && one.front().layer == 0, "exclude remote experts and allow threshold equality");
+        check(hero::program::rank_swaps(heat, slots, 4, 1, 5.1f, held).empty(), "minimum gain");
+        check(hero::program::rank_swaps(heat, slots, 4, 0, 0, none).empty(), "no swap capacity");
+        auto batch = hero::program::SwapBatch::select(5, 3);
+        check(batch.first == 0 && batch.size() == 3, "bounded first upload");
+        batch = hero::program::SwapBatch::select(5, 3, batch.end);
+        check(batch.first == 3 && batch.size() == 2, "partial final upload");
+        batch = hero::program::SwapBatch::select(2, 0);
+        check(batch.first == 0 && batch.end == 2, "pipeline takes the full new range");
+        check(hero::program::SwapBatch::select(0, 0).size() == 0, "empty upload");
+    }
 
     for (double v : {0.0, 0.25, 0.5, 0.7, 0.9, 0.97, 0.999, 1.0}) {
         check(adapt_decay_checked(v, nullptr) == (float) v, "a value in 0..1 is kept");

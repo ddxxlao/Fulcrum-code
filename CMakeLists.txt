@@ -229,6 +229,9 @@ if(HERO_BUILD_TESTS)
   add_executable(model_family_test tests/core/model_family_test.cpp)
   target_link_libraries(model_family_test PRIVATE hero_artifact)
   add_test(NAME model_family_test COMMAND model_family_test)
+  add_executable(pipeline_window_test tests/program/pipeline_window_test.cpp)
+  target_link_libraries(pipeline_window_test PRIVATE fulcrum::engine)
+  add_test(NAME pipeline_window_test COMMAND pipeline_window_test)
   add_executable(batch_read_test tests/program/batch_read_test.cpp)
   target_include_directories(batch_read_test PRIVATE include)
   add_test(NAME batch_read_test COMMAND batch_read_test)
@@ -495,9 +498,11 @@ if(HERO_ENABLE_CUDA OR HERO_ENABLE_HIP)
     endforeach()
   endif()
 
-  add_library(hero_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
+  add_library(hero_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp
+    src/core/expert_dispatch.cpp src/core/expert_lookahead.cpp src/core/remote_experts.cpp
     src/core/remote_expert_opt.cu
-    src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp
+    src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp
+    src/core/verify_batch.cpp src/core/verify_pipeline.cpp src/core/mtp.cpp src/core/dflash2.cpp
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
     src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp)
   target_include_directories(hero_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -610,7 +615,7 @@ if(HERO_ENABLE_CUDA OR HERO_ENABLE_HIP)
     endif()
   endif()
 
-  add_library(hero_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/prefill.cpp)
+  add_library(hero_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/prefill.cpp src/prefill/pipeline.cpp)
   if(HERO_ENABLE_HIP)
     target_sources(hero_prefill PRIVATE src/prefill/wmma_gemm.cu)
   endif()
@@ -653,7 +658,13 @@ if(HERO_ENABLE_CUDA OR HERO_ENABLE_HIP)
   target_include_directories(dflash2_attn_bench PRIVATE ${_hero_gpu_include_directories})
   target_link_libraries(dflash2_attn_bench PRIVATE hero_kernels ${_hero_gpu_runtime_target})
 
-  add_executable(hero src/program/generate.cpp src/program/options.cpp)
+  if(HERO_BUILD_TESTS)
+    add_executable(prefill_pipeline_test tests/prefill/pipeline_test.cpp)
+    target_link_libraries(prefill_pipeline_test PRIVATE hero_prefill)
+    add_test(NAME prefill_pipeline_test COMMAND prefill_pipeline_test)
+  endif()
+
+  add_executable(hero src/program/generate.cpp src/program/command_queue.cpp src/program/options.cpp)
   hero_utf8_manifest(hero)
   target_include_directories(hero PRIVATE ${_hero_gpu_include_directories})
   target_link_libraries(hero PRIVATE hero_engine hero_prefill ${_hero_gpu_runtime_target})

@@ -34,7 +34,6 @@
 #include "hero/core/layout.hpp"
 #include "hero/core/session.hpp"
 #include "hero/core/weights.hpp"
-#include "hero/kernels/gfx_arch.hpp"
 #include "hero/kernels/cpu/expert.hpp"
 #include "hero/kernels/cpu/pool.hpp"
 #include "hero/platform/aux_cpus.hpp"
@@ -91,7 +90,6 @@
 #include "hero/program/batch_groups.hpp"
 #include "hero/kernels/cvec.hpp"
 #include "hero/core/progress.hpp"
-#include "hero/core/device.hpp"
 #include "hero/core/emulate.hpp"
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -182,6 +180,13 @@ static void emit_lp_line(const hero::core::Verifier& ver, int t, int32_t token, 
     }
     std::printf("\n");
 }
+
+#include "hero/program/command_queue.hpp"
+#include "hero/program/pipeline_window.hpp"
+#include "nibble_cache.hpp"
+#include "checkpoints.hpp"
+#include "async_refill.hpp"
+#include "elastic_kv.hpp"
 
 namespace {
 namespace nib = hero::core::nibble;
@@ -413,6 +418,17 @@ bool resident_stage_swaps(hero::core::FileExpertSource& src, const std::vector<i
 }
 
 using hero::program::Options;
+using hero::program::ImgKey;
+using hero::program::ConvCheckpoint;
+using hero::program::ConvStateSizes;
+using hero::program::checkpoint_save;
+using hero::program::checkpoint_failure_is_survivable;
+using hero::program::checkpoint_restore;
+using hero::program::conv_state_sizes;
+using hero::program::CheckpointPool;
+using hero::program::NibbleCache;
+using hero::program::nibble_refusal;
+using hero::program::nibble_max_slot_bytes;
 using hero::program::parse_i64_list;
 using hero::program::usage;
 
@@ -920,159 +936,11 @@ int32_t* res_pairs_alloc(size_t cap, const std::vector<int>& devs) {
     return (int32_t*) p;
 }
 
-class JobThread {
-public:
-    JobThread() : th_([this] { loop(); }) {}
-    ~JobThread() {
-        { std::lock_guard<std::mutex> lk(mu_); quit_ = true; }
-        cv_.notify_one();
-        th_.join();
-    }
-    JobThread(const JobThread&) = delete;
-    JobThread& operator=(const JobThread&) = delete;
-    void post(std::function<void()> f) {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            job_ = std::move(f);
-            has_ = true;
-            done_.store(false, std::memory_order_release);
-        }
-        cv_.notify_one();
-    }
-    bool idle() const { return done_.load(std::memory_order_acquire); }
-    void wait() const { while (!idle()) std::this_thread::yield(); }
-private:
-
-    static int smt_spare_cpu() {
-#if defined(_WIN32)
-        DWORD len = 0;
-        GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
-        if (len == 0) return -1;
-        std::vector<char> buf(len);
-        if (!GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(),
-                                              &len))
-            return -1;
-        int best = -1, core = 0;
-        for (const char* p = buf.data(); p < buf.data() + len;
-             p += ((const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) p)->Size, ++core) {
-            const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) p;
-            const GROUP_AFFINITY& ga = e->Processor.GroupMask[0];
-            int seen = 0;
-            for (int bit = 0; bit < 64; ++bit)
-                if ((ga.Mask & (1ull << bit)) && ++seen == 2 && core > 0) best = ga.Group * 64 + bit;
-        }
-        return best;
-#else
-        return -1;
-#endif
-    }
-    void loop() {
-
-        hero::platform::name_this_thread("hero-adapt-job");
-        const char* c = std::getenv("HERO_ADAPT_JOB_CPU");
-        const int cpu = c != nullptr ? std::atoi(c) : smt_spare_cpu();
-        if (cpu >= 0) (void) hero::kernels::cpu::pin_current_thread(cpu);
-        if (c != nullptr) hero::aux_cpus::note_owned_thread();
-        else if (cpu < 0) hero::aux_cpus::pin_current_thread();
-        for (;;) {
-            std::function<void()> f;
-            {
-                std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [&] { return has_ || quit_; });
-                if (!has_) return;
-                f = std::move(job_);
-                has_ = false;
-            }
-            f();
-            done_.store(true, std::memory_order_release);
-        }
-    }
-    std::mutex mu_;
-    std::condition_variable cv_;
-    std::function<void()> job_;
-    bool has_ = false, quit_ = false;
-    std::atomic<bool> done_{true};
-    std::thread th_;
-};
-
-using ImgKey = hero::core::ConversationImageKey;
-using ConvCheckpoint = hero::core::ConversationCheckpoint;
-
 uint64_t fnv1a(const void* data, size_t n, uint64_t h = 1469598103934665603ull) {
     const uint8_t* p = (const uint8_t*) data;
     for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; }
     return h;
 }
-
-using ConvStateSizes = hero::core::ConversationStateSizes;
-
-ConvStateSizes conv_state_sizes(const hero::core::ModelGeometry& g, const hero::core::SessionState& ss) {
-    ConvStateSizes z;
-    std::string error;
-
-    hero::core::conversation_session_sizes(g, ss, z, error);
-    return z;
-}
-
-bool checkpoint_save(ConvCheckpoint& c, const hero::core::SessionState& ss, const hero::core::ModelGeometry& g) {
-    std::string error;
-    if (hero::core::conversation_checkpoint_save(c, ss, g, error)) return true;
-    std::fprintf(stderr, "hero serve: checkpoint save: %s\n", error.c_str());
-    return false;
-}
-
-bool checkpoint_failure_is_survivable() {
-    (void) cudaGetLastError();
-    return cudaDeviceSynchronize() == cudaSuccess;
-}
-
-bool checkpoint_restore(const ConvCheckpoint& c, hero::core::SessionState& ss, const hero::core::ModelGeometry& g) {
-    std::string error;
-    if (hero::core::conversation_checkpoint_restore(c, ss, g, error)) return true;
-    std::fprintf(stderr, "hero serve: checkpoint restore: %s\n", error.c_str());
-    return false;
-}
-
-class CheckpointPool {
-public:
-    explicit CheckpointPool(bool on, size_t cap = 2) : on_(on), cap_(cap) {}
-    bool on() const { return on_; }
-    size_t cap() const { return cap_; }
-    size_t held() { std::lock_guard<std::mutex> lk(mu_); return free_.size(); }
-    void give(ConvCheckpoint&& c) {
-        if (!on_ || c.gdn.empty()) return;
-        hero::core::conversation_checkpoint_join(c.gdn.data());
-        clear_marks(c);
-        std::lock_guard<std::mutex> lk(mu_);
-        if (free_.size() < cap_) free_.push_back(std::move(c));
-    }
-    ConvCheckpoint take() {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (!on_ || free_.empty()) return ConvCheckpoint{};
-        ConvCheckpoint c = std::move(free_.back());
-        free_.pop_back();
-        return c;
-    }
-
-    template <class Drop> void erase_if(std::vector<ConvCheckpoint>& v, Drop drop) {
-        size_t w = 0;
-        for (size_t i = 0; i < v.size(); ++i) {
-            if (drop(static_cast<const ConvCheckpoint&>(v[i]))) { give(std::move(v[i])); continue; }
-            if (w != i) v[w] = std::move(v[i]);
-            ++w;
-        }
-        v.erase(v.begin() + (std::ptrdiff_t) w, v.end());
-    }
-private:
-    static void clear_marks(ConvCheckpoint& c) {
-        c.ids.clear(); c.imgs.clear(); c.used = 0; c.pinned = false; c.dev_tag = 0;
-        for (ConvCheckpoint& part : c.stage_parts) clear_marks(part);
-    }
-    bool on_;
-    size_t cap_;
-    std::mutex mu_;
-    std::vector<ConvCheckpoint> free_;
-};
 
 class StageThreads {
 public:
@@ -1409,272 +1277,6 @@ hero::kernels::cpu::PoolAffinity measure_pool_affinity(hero::core::ExpertSource*
 
 std::thread g_warm_thr;
 struct WarmJoin { ~WarmJoin() { if (g_warm_thr.joinable()) g_warm_thr.join(); } } g_warm_join;
-
-uint64_t nibble_max_slot_bytes() {
-    const auto& lay = hero::kernels::cpu::expert_layout();
-    uint64_t m = lay.max_blob;
-    if (nib::any_on())
-        for (int64_t l = 0; l < lay.n_layers; ++l) m = std::max<uint64_t>(m, nib::slot_bytes(l));
-    return m;
-}
-
-#if HERO_EXPERT_NIBBLE_BUILT
-
-struct NibbleCache {
-    static constexpr int64_t kBatch = 64;
-    struct Pending { int32_t expert, slot; const uint8_t* blob; };
-    struct Batch { int32_t layer; int64_t at, n; };
-    hero::core::ExpertCache* cache = nullptr;
-    int dev = 0;
-    std::vector<std::vector<Pending>> pending;
-    std::vector<Batch> batches;
-    std::vector<std::pair<int32_t, int32_t>> pairs;
-    std::vector<int32_t> slots;
-    unsigned long long* h_ptrs = nullptr;
-    unsigned long long* d_ptrs = nullptr;
-    unsigned long long* d_ref = nullptr;
-    unsigned long long* d_now = nullptr;
-    unsigned long long* d_bad = nullptr;
-    uint8_t* staging = nullptr;
-    uint64_t raw_max = 0;
-    cudaStream_t stream = nullptr;
-    int64_t cap = 0, n = 0;
-    double seconds = 0;
-
-    bool active() const { return cache != nullptr; }
-
-    static std::string cuda_fail(const char* what, cudaError_t e) { return std::string(what) + ": " + cudaGetErrorString(e); }
-
-    bool begin(hero::core::ExpertCache& c, int64_t want, std::string& err) {
-        if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
-        cache = &c;
-        cap = want > 0 ? want : 1;
-        const auto& lay = hero::kernels::cpu::expert_layout();
-        pending.assign((size_t) lay.n_layers, {});
-        for (int64_t l = 0; l < lay.n_layers; ++l)
-            if (nib::layer(l).on) raw_max = std::max<uint64_t>(raw_max, nib::layer(l).raw_bytes);
-        cudaError_t e = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
-        if (e == cudaSuccess) e = cudaMallocHost((void**) &h_ptrs, (size_t) cap * 8);
-        if (e == cudaSuccess) e = cudaMalloc((void**) &d_ptrs, (size_t) cap * 8);
-        if (e == cudaSuccess) e = cudaMalloc((void**) &d_ref, (size_t) cap * 8);
-        if (e == cudaSuccess) e = cudaMalloc((void**) &d_now, (size_t) cap * 8);
-        if (e == cudaSuccess) e = cudaMalloc((void**) &d_bad, (size_t) lay.n_layers * 8);
-        if (e == cudaSuccess) e = cudaMemsetAsync(d_bad, 0, (size_t) lay.n_layers * 8, stream);
-        if (e == cudaSuccess) e = cudaMalloc((void**) &staging, (size_t) ((uint64_t) kBatch * raw_max));
-        if (e != cudaSuccess) {
-            err = cuda_fail("the 4-bit fill's buffers", e);
-            return false;
-        }
-        if (const int rc = nib::prepare((void*) stream); rc != 0) {
-            err = std::string("the 4-bit fill's GGUF codebooks: ") +
-                  (rc == (int) cudaErrorInvalidValue ? "a grid entry is not unique" : cudaGetErrorString((cudaError_t) rc));
-            return false;
-        }
-        return true;
-    }
-
-    bool add(int32_t layer, int32_t expert, int32_t slot, const uint8_t* blob, std::string& err) {
-        auto& q = pending[(size_t) layer];
-        q.push_back({expert, slot, blob});
-        return (int64_t) q.size() < kBatch || flush(layer, err);
-    }
-
-    bool flush(int32_t layer, std::string& err) {
-        auto& q = pending[(size_t) layer];
-        if (q.empty()) return true;
-        const auto t0 = std::chrono::steady_clock::now();
-        const nib::LayerVram& L = nib::layer(layer);
-        const int64_t k = (int64_t) q.size();
-        if (n + k > cap) {
-            err = "the 4-bit fill was given more converted pairs than it counted";
-            return false;
-        }
-        cudaError_t e = cudaSuccess;
-        for (int64_t i = 0; i < k && e == cudaSuccess; ++i) {
-            uint8_t* dst = cache->device_slot(q[(size_t) i].slot);
-            if (dst == nullptr || cache->slot_room(q[(size_t) i].slot) < L.hashed) {
-                err = "the 4-bit fill: slot " + std::to_string(q[(size_t) i].slot) +
-                      (dst == nullptr ? " is outside the cache" : " is smaller than a 4-bit slot");
-                return false;
-            }
-            h_ptrs[n + i] = (unsigned long long) (uintptr_t) dst;
-            e = cudaMemcpyAsync(staging + (uint64_t) i * L.raw_bytes, q[(size_t) i].blob, (size_t) L.raw_bytes,
-                                cudaMemcpyHostToDevice, stream);
-        }
-        if (e == cudaSuccess) e = cudaMemcpyAsync(d_ptrs + n, h_ptrs + n, (size_t) k * 8, cudaMemcpyHostToDevice, stream);
-        if (e != cudaSuccess) {
-            err = cuda_fail("the 4-bit fill's copies in", e);
-            return false;
-        }
-        auto m2 = [&](const char* what, int rc) -> bool {
-            if (rc == 0) return true;
-            err = std::string("the 4-bit ") + what + ": " + cudaGetErrorString((cudaError_t) rc);
-            return false;
-        };
-        if (!m2("transcoder", nib::transcode(L, staging, k, d_ptrs + n, d_bad + layer, (void*) stream))) return false;
-        for (int64_t i = 0; i < k && e == cudaSuccess; ++i)
-            e = cudaMemcpyAsync((uint8_t*) (uintptr_t) h_ptrs[n + i] + nib::kDownOff,
-                                staging + (uint64_t) i * L.raw_bytes + L.raw_down_off, (size_t) L.down_bytes,
-                                cudaMemcpyDeviceToDevice, stream);
-        if (e != cudaSuccess) {
-            err = cuda_fail("the 4-bit fill's down rows", e);
-            return false;
-        }
-        if (!m2("GGUF check", nib::check_gguf(L, staging, k, d_ptrs + n, d_bad + layer, (void*) stream))) return false;
-        if (!m2("slot hash", nib::hash_slots(L, d_ptrs + n, k, d_ref + n, (void*) stream))) return false;
-
-        for (const Pending& p : q) {
-            pairs.emplace_back(layer, p.expert);
-            slots.push_back(p.slot);
-        }
-        batches.push_back({layer, n, k});
-        n += k;
-        q.clear();
-        seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        return true;
-    }
-
-    bool finish(std::string& err) {
-        for (int32_t l = 0; l < (int32_t) pending.size(); ++l)
-            if (!flush(l, err)) return false;
-        const auto t0 = std::chrono::steady_clock::now();
-        cudaError_t e = cudaStreamSynchronize(stream);
-        std::vector<unsigned long long> bad(pending.size(), 0);
-        if (e == cudaSuccess) e = cudaMemcpy(bad.data(), d_bad, bad.size() * 8, cudaMemcpyDeviceToHost);
-        if (staging != nullptr) (void) cudaFree(staging);
-        staging = nullptr;
-        seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        if (e != cudaSuccess) {
-            err = cuda_fail("the 4-bit fill", e);
-            return false;
-        }
-        for (size_t l = 0; l < bad.size(); ++l)
-            if (bad[l] != 0) {
-                char b[192];
-                std::snprintf(b, sizeof b, "%slayer %zu (%s): %llu items or words do not round-trip", err.empty() ? "" : "; ",
-                              l, nib::fmt_name(nib::layer((int64_t) l).gu_type), bad[l]);
-                err += b;
-            }
-        if (!err.empty()) {
-            err += " - the 4-bit code does not hold these weights (HERO_EXPERT_NIBBLE_SKIP=<layers> keeps a layer's "
-                   "GGUF blocks)";
-            return false;
-        }
-        return true;
-    }
-
-    bool check(int32_t layer, int32_t expert, const uint8_t* raw, std::string& err) const {
-        int64_t at = -1;
-        for (size_t i = 0; i < pairs.size() && at < 0; ++i)
-            if (pairs[i].first == layer && pairs[i].second == expert) at = (int64_t) i;
-        if (at < 0 || raw == nullptr) {
-            err = "the 4-bit check: no converted slot or no GGUF blob for layer " + std::to_string(layer) + " expert " +
-                  std::to_string(expert);
-            return false;
-        }
-        const nib::LayerVram& L = nib::layer(layer);
-        std::vector<uint8_t> got((size_t) L.hashed);
-        unsigned long long h = 0;
-        cudaError_t e = cudaMemcpy(got.data(), cache->device_slot(slots[(size_t) at]), got.size(), cudaMemcpyDeviceToHost);
-        if (e == cudaSuccess) e = cudaMemcpy(&h, d_ref + at, 8, cudaMemcpyDeviceToHost);
-        if (e != cudaSuccess) {
-            err = cuda_fail("the 4-bit check's read back", e);
-            return false;
-        }
-        const char* why = nib::hash_host(got.data(), L.hashed) != h ? "the device slot hash differs from the host reference"
-                        : std::memcmp(got.data() + nib::kDownOff, raw + L.raw_down_off, (size_t) L.down_bytes) != 0
-                            ? "the down rows differ from the GGUF blob's"
-                            : nullptr;
-        if (why != nullptr) {
-            err = "layer " + std::to_string(layer) + " expert " + std::to_string(expert) + " (" + nib::fmt_name(L.gu_type) +
-                  "): " + why;
-            return false;
-        }
-        return true;
-    }
-
-    bool recheck(std::string& err, int64_t& bad_layer) {
-        bad_layer = -1;
-        if (n == 0) return true;
-        const hero::core::OnDevice on(dev);
-        for (const Batch& b : batches) {
-            const int rc = nib::hash_slots(nib::layer(b.layer), d_ptrs + b.at, b.n, d_now + b.at, (void*) stream);
-            if (rc != 0) {
-                err = cuda_fail("the slot hash", (cudaError_t) rc);
-                return false;
-            }
-        }
-        std::vector<unsigned long long> ref((size_t) n), now((size_t) n);
-        cudaError_t e = cudaStreamSynchronize(stream);
-        if (e == cudaSuccess) e = cudaMemcpy(ref.data(), d_ref, (size_t) n * 8, cudaMemcpyDeviceToHost);
-        if (e == cudaSuccess) e = cudaMemcpy(now.data(), d_now, (size_t) n * 8, cudaMemcpyDeviceToHost);
-        if (e != cudaSuccess) {
-            err = cuda_fail("the slot hash read back", e);
-            return false;
-        }
-        for (int64_t i = 0; i < n; ++i)
-            if (ref[(size_t) i] != now[(size_t) i]) {
-                char b[224];
-                std::snprintf(b, sizeof b, "CUDA%d: layer %d expert %d (slot %d) hashes %016llx, %016llx at load", dev,
-                              (int) pairs[(size_t) i].first, (int) pairs[(size_t) i].second, (int) slots[(size_t) i],
-                              now[(size_t) i], ref[(size_t) i]);
-                err = b;
-                bad_layer = pairs[(size_t) i].first;
-                return false;
-            }
-        return true;
-    }
-};
-#else
-
-struct NibbleCache {
-    int64_t n = 0;
-    double seconds = 0;
-    std::vector<std::pair<int32_t, int32_t>> pairs;
-    bool active() const { return false; }
-    bool begin(hero::core::ExpertCache&, int64_t, std::string& err) { err = "the 4-bit slots are not in this build"; return false; }
-    bool add(int32_t, int32_t, int32_t, const uint8_t*, std::string& err) { err = "the 4-bit slots are not in this build"; return false; }
-    bool finish(std::string&) { return true; }
-    bool check(int32_t, int32_t, const uint8_t*, std::string& err) const { err = "the 4-bit slots are not in this build"; return false; }
-    bool recheck(std::string&, int64_t& bad_layer) { bad_layer = -1; return true; }
-};
-#endif
-
-std::string nibble_refusal(const Options& o) {
-    const nib::Config& c = nib::config();
-    if (!c.error.empty()) return c.error;
-#if !HERO_EXPERT_NIBBLE_BUILT || !defined(HERO_NATIVE_EXPERTS)
-    (void) o;
-    return "the 4-bit slots and their kernels are in the CUDA build with HERO_EXPERIMENTAL_SM60 and native experts only";
-#else
-    int count = 0;
-    if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) {
-        (void) cudaGetLastError();
-        return "no CUDA device";
-    }
-    for (int d = 0; d < count; ++d) {
-        cudaDeviceProp p{};
-        if (cudaGetDeviceProperties(&p, d) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return "cannot read CUDA" + std::to_string(d) + "'s properties";
-        }
-        if (p.major != 6 || p.minor != 0)
-            return "CUDA" + std::to_string(d) + " (" + p.name + ") is compute capability " + std::to_string(p.major) + "." +
-                   std::to_string(p.minor) + ": the 4-bit slots are for compute capability 6.0 (GP100) only";
-    }
-    if (std::string e = nib::env_conflicts(); !e.empty()) return e;
-    if (o.peer_device >= 1) return "--peer-device (its cache holds GGUF blobs)";
-    for (size_t r = 0; r < o.expert_cache_remote.size(); ++r)
-        if (o.expert_cache_remote[r] > 0 || o.expert_cache_remote_auto[r])
-            return "remote expert caches (--expert-cache-device1..3 hold GGUF blobs)";
-    if (o.kv_grow) return "--kv-grow (the elastic K/V moves slots at their GGUF size)";
-    if (o.vram_elastic) return "--vram-elastic (it refills slots with GGUF blobs)";
-    if (o.expert_profile.empty())
-        return "no --expert-profile (every expert must be VRAM-resident from the profile fill)";
-    if (o.expert_cache == 0) return "--expert-cache 0 (no VRAM slots to convert)";
-    return {};
-#endif
-}
 
 }
 
@@ -6537,205 +6139,7 @@ int main(int argc, char** argv) {
         return pick.best.opt.chunk;
     };
 
-    struct KvGrow {
-        bool on = false;
-        int64_t top = 0, lo = 0;
-        int64_t floor = 128;
-        int64_t step = 8192;
-        int64_t cells = 0;
-        std::vector<hero::core::VmmChunk> spare;
-        int64_t grows = 0, trims = 0, fresh = 0, evicted = 0, refilled = 0;
-    } kvg;
-    auto kvg_start = [&](int64_t top) {
-        kvg.on = hero::core::qsa_kv_elastic() && xcache.vmm_range() != nullptr && d_res != nullptr &&
-                 !host_res.empty() && srcp != nullptr && top > kvg.floor;
-        if (!kvg.on) return;
-        kvg.top = kvg.lo = top;
-        kvg.cells = hero::core::qsa_kv_elastic_cells();
-        if (const char* v = std::getenv("HERO_KV_GROW_STEP"); v != nullptr && std::atoll(v) > 0) kvg.step = std::atoll(v);
-
-        if (const char* v = std::getenv("HERO_KV_GROW_FLOOR"); v != nullptr && std::atoll(v) > 0) kvg.floor = std::atoll(v);
-        std::fprintf(stderr, "hero generate: elastic K/V: %lld of %lld cells in VRAM (%.2f of %.2f GiB); the expert "
-                             "cache (%lld slots) gives the K/V room below slot %lld as the context grows\n",
-                     (long long) kvg.cells, (long long) o.max_context,
-                     (double) hero::core::qsa_kv_elastic_mapped_bytes() / 1073741824.0,
-                     (double) hero::core::qsa_kv_elastic_full_bytes() / 1073741824.0, (long long) xcache.slots(),
-                     (long long) top);
-    };
-
-    auto kvg_ensure = [&](int64_t cells, const std::function<void()>& quiesce) -> bool {
-        if (!kvg.on || cells <= kvg.cells) return true;
-        const int64_t target = std::min<int64_t>(o.max_context, (cells + kvg.step - 1) / kvg.step * kvg.step);
-        const int64_t need = hero::core::qsa_kv_elastic_need(target);
-        if (need == 0) { kvg.cells = hero::core::qsa_kv_elastic_cells(); return true; }
-        quiesce();
-        hero::core::VmmRange& r = *xcache.vmm_range();
-        const uint64_t G = hero::core::vmm_granularity();
-        std::vector<int32_t> owner;
-
-        std::vector<int32_t> rank;
-        std::vector<std::pair<float, int32_t>> cold;
-        auto heat = [&](int32_t i) -> float {
-            const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[(size_t) i];
-            return u * 1048576.0f - (float) rank[(size_t) i];
-        };
-        const auto& lay = hero::kernels::cpu::expert_layout();
-        int64_t gave = 0, moved = 0;
-        auto freeable = [&]() -> int64_t {
-            const int64_t c0 = (int64_t) ((xcache.slot_offset(kvg.lo) + G - 1) / G);
-            const int64_t c1 = (int64_t) (xcache.slot_offset(kvg.top) / G);
-            int64_t k = 0;
-            for (int64_t c = c0; c < c1; ++c) k += r.mapped(c) ? 1 : 0;
-            return k;
-        };
-        while ((int64_t) kvg.spare.size() + freeable() < need && kvg.lo > kvg.floor) {
-            if (owner.empty()) {
-                owner.assign((size_t) xcache.slots(), -1);
-                for (size_t i = 0; i < host_res.size(); ++i)
-                    if (host_res[i] >= 0 && host_res[i] < xcache.slots()) owner[(size_t) host_res[i]] = (int32_t) i;
-                rank.assign(host_res.size(), (int32_t) profile.size());
-                for (size_t r = 0; r < profile.size(); ++r)
-                    rank[(size_t) profile[r].first * (size_t) g.n_expert + (size_t) profile[r].second] = (int32_t) r;
-                for (size_t i = 0; i < host_res.size(); ++i)
-                    if (host_res[i] >= kvg.top) cold.emplace_back(heat((int32_t) i), (int32_t) i);
-                std::sort(cold.begin(), cold.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-            }
-            --kvg.lo;
-            ++gave;
-            if (const int32_t oi = owner[(size_t) kvg.lo]; oi >= 0) {
-                const int64_t layer = oi / g.n_expert;
-                int32_t vi = -1;
-                if (!cold.empty() && cold.back().first < heat(oi)) {
-                    vi = cold.back().second;
-                    const int32_t vs = host_res[(size_t) vi];
-                    nib::guard_raw(layer, "the elastic K/V's slot move (kvg_ensure)");
-                    if (xcache.slot_offset(vs + 1) - xcache.slot_offset(vs) < lay.blob_bytes(layer) ||
-                        cudaMemcpy(xcache.device_slot(vs), xcache.device_slot((int32_t) kvg.lo),
-                                   (size_t) lay.blob_bytes(layer), cudaMemcpyDeviceToDevice) != cudaSuccess)
-                        vi = -1;
-                    else {
-                        cold.pop_back();
-                        host_res[(size_t) oi] = vs;
-                        host_res[(size_t) vi] = hero::core::kNotResident;
-                        ++moved;
-                    }
-                }
-                if (vi < 0) host_res[(size_t) oi] = hero::core::kNotResident;
-                ++kvg.evicted;
-            }
-        }
-
-        if (gave > 0 && cudaDeviceSynchronize() != cudaSuccess) {
-            std::fprintf(stderr, "hero: moving experts for the K/V failed: %s\n", cudaGetErrorString(cudaGetLastError()));
-            return false;
-        }
-        {
-            const int64_t c0 = (int64_t) ((xcache.slot_offset(kvg.lo) + G - 1) / G);
-            const int64_t c1 = (int64_t) (xcache.slot_offset(kvg.top) / G);
-            for (int64_t c = c0; c < c1; ++c)
-                if (r.mapped(c))
-                    if (const hero::core::VmmChunk h = r.unmap(c)) kvg.spare.push_back(h);
-        }
-        if (gave > 0 &&
-            cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
-            std::fprintf(stderr, "hero: the residency table upload failed: %s\n", cudaGetErrorString(cudaGetLastError()));
-            return false;
-        }
-        int64_t fresh = 0;
-        auto grow_take = [&]() -> hero::core::VmmChunk {
-            if (kvg.spare.empty()) { ++fresh; return 0; }
-            const hero::core::VmmChunk h = kvg.spare.back();
-            kvg.spare.pop_back();
-            return h;
-        };
-        bool ok = hero::core::qsa_kv_elastic_grow(target, grow_take);
-
-        if (!ok && hero::core::conversation_park_vram_release_all() > 0) {
-            (void) cudaGetLastError();
-            ok = hero::core::qsa_kv_elastic_grow(target, grow_take);
-        }
-        kvg.fresh += fresh;
-        kvg.cells = hero::core::qsa_kv_elastic_cells();
-        ++kvg.grows;
-        std::fprintf(stderr, "hero: K/V grown to %lld cells (%.2f GiB); the expert cache gave %lld slots for it, "
-                             "%lld hotter experts moved to colder ones' slots (%lld of %lld slots hold experts)%s\n",
-                     (long long) kvg.cells, (double) hero::core::qsa_kv_elastic_mapped_bytes() / 1073741824.0,
-                     (long long) gave, (long long) moved, (long long) (kvg.lo + (xcache.slots() - kvg.top)),
-                     (long long) xcache.slots(),
-                     fresh > 0 ? " - and new VRAM, the cache being at its floor" : "");
-        if (!ok)
-            std::fprintf(stderr, "hero: the K/V could not grow to %lld cells (%s)\n", (long long) target,
-                         cudaGetErrorString(cudaGetLastError()));
-        return ok;
-    };
-
-    auto kvg_trim = [&](int64_t cells, int64_t hold) -> bool {
-        if (!kvg.on) return true;
-
-        const int64_t want = std::max<int64_t>(cells, hold);
-        const int64_t target = std::max<int64_t>(kvg.step, (want + kvg.step - 1) / kvg.step * kvg.step);
-        if (kvg.cells < target + 2 * kvg.step || kvg.lo >= kvg.top) return true;
-        hero::core::qsa_kv_elastic_shrink(target, [&](hero::core::VmmChunk h) { kvg.spare.push_back(h); });
-        kvg.cells = hero::core::qsa_kv_elastic_cells();
-        hero::core::VmmRange& r = *xcache.vmm_range();
-        const uint64_t G = hero::core::vmm_granularity();
-        const int64_t c1 = (int64_t) (xcache.slot_offset(kvg.top) / G);
-        {
-            const int64_t c0 = (int64_t) (xcache.slot_offset(kvg.lo) / G);
-            int64_t cend = c0, need = (int64_t) kvg.spare.size();
-            while (cend < c1 && need > 0) need -= r.mapped(cend++) ? 0 : 1;
-            if (!r.map_range(c0, cend, [&]() -> hero::core::VmmChunk {
-                    if (kvg.spare.empty()) return 0;
-                    const hero::core::VmmChunk h = kvg.spare.back();
-                    kvg.spare.pop_back();
-                    return h;
-                }))
-                std::fprintf(stderr, "hero: the expert cache could not take its VRAM back from the K/V\n");
-        }
-        const int64_t lo0 = kvg.lo;
-        while (kvg.lo < kvg.top) {
-            const int64_t a = (int64_t) (xcache.slot_offset(kvg.lo) / G);
-            const int64_t b = (int64_t) ((xcache.slot_offset(kvg.lo + 1) + G - 1) / G);
-            bool all = true;
-            for (int64_t c = a; c < b && all; ++c) all = r.mapped(c);
-            if (!all) break;
-            ++kvg.lo;
-        }
-
-        const auto& lay = hero::kernels::cpu::expert_layout();
-        std::vector<std::pair<size_t, int32_t>> filled;
-        size_t pi = 0;
-        for (int64_t s = lo0; s < kvg.lo; ++s) {
-            const uint64_t room = xcache.slot_offset(s + 1) - xcache.slot_offset(s);
-            for (; pi < profile.size(); ++pi) {
-                const int32_t l = profile[pi].first, e = profile[pi].second;
-                const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) e;
-                if (host_res[i] >= 0 || lay.blob_bytes(l) > room) continue;
-                const uint8_t* b = srcp->blob_stable(l, e);
-                if (b == nullptr) continue;
-                nib::guard_raw(l, "the elastic K/V's refill (kvg_trim)");
-                cudaMemcpyAsync(xcache.device_slot((int32_t) s), b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice,
-                                nullptr);
-                filled.emplace_back(i, (int32_t) s);
-                ++pi;
-                break;
-            }
-        }
-        if (cudaDeviceSynchronize() != cudaSuccess) {
-            std::fprintf(stderr, "hero: refilling the expert cache failed: %s\n", cudaGetErrorString(cudaGetLastError()));
-            return false;
-        }
-        for (const auto& [i, s] : filled) host_res[i] = s;
-        kvg.refilled += (int64_t) filled.size();
-
-        if (res_put(d_res) != cudaSuccess) return false;
-        for (const hero::core::VmmChunk h : kvg.spare) hero::core::vmm_chunk_free(h);
-        kvg.spare.clear();
-        ++kvg.trims;
-        std::fprintf(stderr, "hero: K/V trimmed to %lld cells; %lld slots back to the expert cache, refilled from "
-                             "the profile\n", (long long) kvg.cells, (long long) (kvg.lo - lo0));
-        return true;
-    };
+    hero::program::ElasticKV kvg(xcache, srcp, host_res, d_res, profile, drive.d.usage, g.n_expert, o.max_context);
 
     auto adapt_async_off = [&](const char* why) {
         std::fprintf(stderr, "hero generate: --adapt-async 1 is off (%s): the blocking adaptive tier\n", why);
@@ -7591,7 +6995,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        kvg_start(borrow != nullptr ? (int64_t) lend_first : xcache.slots());
+        kvg.start(borrow != nullptr ? (int64_t) lend_first : xcache.slots());
 
         constexpr int kPenaltyWindowCap = 4096;
         constexpr size_t kHistSlots = (size_t) kPenaltyWindowCap * (size_t) hero::kernels::kVerifyMaxT;
@@ -8939,30 +8343,11 @@ int main(int argc, char** argv) {
         auto adapt = [&]() -> bool {
             if (!pending.empty()) return true;
             if (remote_opt && !remote_opt->adapt(drive.d.usage, host_res, pending, o.adapt_swaps, *srcp)) return false;
-            struct Swap { float gain; int32_t layer, in, out; };
-            std::vector<Swap> swaps;
-            std::vector<std::pair<float, int32_t>> cand, vict;
-            for (int64_t l = 0; l < g.n_layers; ++l) {
-                cand.clear();
-                vict.clear();
-                const float* u = drive.d.usage.data() + l * g.n_expert;
-                const int32_t* r = host_res.data() + l * g.n_expert;
-                for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                    if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e)) cand.emplace_back(u[e], e); }
-                    else vict.emplace_back(u[e], e);
-                }
-                if (cand.empty() || vict.empty()) continue;
-                std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
-                const size_t nc = std::min(cand.size(), vict.size());
-                std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
-                                  [](auto& a, auto& b) { return a.first < b.first; });
-                for (size_t i = 0; i < nc; ++i) {
-                    if (cand[i].first < vict[i].first + o.adapt_min_gain) break;
-                    swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
-                }
-            }
-            std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
-            if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
+            using Swap = hero::program::ExpertSwap;
+            auto swaps = hero::program::rank_swaps(drive.d.usage, host_res, g.n_expert, o.adapt_swaps,
+                                                   o.adapt_min_gain, [&](int64_t l, int32_t e) {
+                return (peer.valid() && peer.has(l, e)) || (remote_opt && remote_opt->owns(l, e)) || helper_holds(l, e);
+            });
             if (aov) {
                 std::stable_sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.layer < b.layer; });
                 agate.landed.store(-1, std::memory_order_release);
@@ -9093,379 +8478,30 @@ int main(int argc, char** argv) {
             return true;
         };
 
-        struct ASwap { int32_t layer, in, out, slot; int home; int64_t j; bool exchange; const uint8_t* from; };
-        struct AHome { hero::core::ExpertCache* cache; cudaStream_t stream; cudaEvent_t ev; int dev; bool used; };
-        enum class AState { Idle, Pick, CopyBack, SwapIn, RamFence, Commit };
-        AState astate = AState::Idle;
-        std::vector<ASwap> aswaps;
-        std::vector<float> a_usage;
-        std::vector<int32_t> a_res;
-        int64_t a_win = 0, a_last = 0, a_rounds = 0, a_swapped = 0;
-        double a_ms = 0;
-        Clock::time_point a_t0;
-        std::atomic<bool> a_err{false};
-        double a_pick_ms = 0;
-        size_t a_lo = 0, a_hi = 0, a_bi = 0;
-        std::vector<AHome> ahomes;
-        std::unique_ptr<JobThread> ajob;
-
-        const bool a_arena = srcp == &arena_src;
-
-        const int64_t a_cap = a_arena ? o.adapt_swaps : std::min<int64_t>(o.adapt_swaps, 96);
-        const auto a_env = [](const char* name, int def) {
-            const char* v = std::getenv(name);
-            return v != nullptr && *v != 0 ? std::atoi(v) : def;
-        };
-
-        const bool a_inline = a_arena && a_env("HERO_ADAPT_PICK_INLINE", 1) != 0;
-        const bool a_wait = a_arena && a_env("HERO_ADAPT_ASYNC_WAIT", 1) != 0;
-        const size_t a_batch = a_arena ? (size_t) std::max(0, a_env("HERO_ADAPT_ASYNC_BATCH", 0)) : 0;
-
-        const bool a_self = o.adapt_async_self && !o.adapt_async && a_arena && !drive.d.usage.empty();
-        if ((o.adapt_async || a_self) && !drive.d.usage.empty() &&
-            ((src.complement_ready() && src.exchange_capacity() >= 2 * a_cap) || a_arena)) {
-            ahomes.push_back({&xcache, adapt_stream, adapt_ev, 0, false});
-            for (auto& st : stages) ahomes.push_back({&st->cache, st->adapt_stream, st->adapt_ev, st->dev, false});
+        hero::program::AsyncRefill async_refill(o, src, arena_src, srcp, host_res, drive.d.usage, heat, g.n_expert,
+                                           helper_holds, stage_of, res_upload);
+        hero::core::AdaptAsyncSelf asw;
+        const bool arena = srcp == &arena_src;
+        const bool self = o.adapt_async_self && !o.adapt_async && arena;
+        if ((o.adapt_async || self) && async_refill.supported()) {
+            async_refill.add_home(xcache, adapt_stream, adapt_ev, 0);
+            for (auto& st : stages) async_refill.add_home(st->cache, st->adapt_stream, st->adapt_ev, st->dev);
             if (o.adapt_async) {
-                ajob = std::make_unique<JobThread>();
+                async_refill.enable();
                 std::fprintf(stderr, "hero serve: adaptive tier asynchronous (--adapt-async 1): up to %lld swaps per round, "
-                                     "a round every %d windows%s\n", (long long) a_cap, o.adapt_every,
-                             a_arena ? " (arena: copy-in only)" : "");
+                                     "a round every %d windows%s\n", (long long) async_refill.capacity(), o.adapt_every,
+                             arena ? " (arena: copy-in only)" : "");
             } else {
+                asw.arm();
                 std::fprintf(stderr, "hero serve: adaptive tier: blocking, and the asynchronous tier is tried once the session "
                                      "shows the swaps hold the windows up (--adapt-async 0 or HERO_ADAPT_ASYNC=0: never)\n");
             }
         }
-        hero::core::AdaptAsyncSelf asw;
-        if (a_self && !ahomes.empty()) asw.arm();
-
-        std::function<bool(int)> a_pl_idle;
-        std::vector<uint8_t> a_back_due(ahomes.size(), 0), a_in_due(ahomes.size(), 0), a_ram_due(ahomes.size(), 0);
-        std::vector<uint64_t> a_gap_seq(ahomes.size(), 0), a_ram_mark(ahomes.size(), 0);
-        bool a_res_dirty = false;
-        auto a_due = [](const std::vector<uint8_t>& v) {
-            return std::any_of(v.begin(), v.end(), [](uint8_t b) { return b != 0; });
-        };
-        auto a_mark = [&](AHome& h) {
-            const hero::core::OnDevice on(h.dev);
-            if (cudaEventRecord(h.ev, h.stream) != cudaSuccess) a_err = true;
-            (void) cudaStreamQuery(h.stream);
-            h.used = true;
-        };
-        auto a_pick = [&]() {
-            struct C { float gain; int32_t layer, in, out; };
-            std::vector<C> all;
-            std::vector<std::pair<float, int32_t>> cand, vict;
-            for (int64_t l = 0; l < g.n_layers; ++l) {
-                cand.clear();
-                vict.clear();
-                const float* u = a_usage.data() + l * g.n_expert;
-                const int32_t* r = a_res.data() + l * g.n_expert;
-                for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                    if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e)) cand.emplace_back(u[e], e); }
-                    else vict.emplace_back(u[e], e);
-                }
-                if (cand.empty() || vict.empty()) continue;
-                std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
-                const size_t nc = std::min(cand.size(), vict.size());
-                std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
-                                  [](auto& a, auto& b) { return a.first < b.first; });
-                for (size_t i = 0; i < nc; ++i) {
-                    if (cand[i].first < vict[i].first + o.adapt_min_gain) break;
-                    all.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
-                }
-            }
-            std::sort(all.begin(), all.end(), [](const C& a, const C& b) { return a.gain > b.gain; });
-            aswaps.clear();
-            for (const C& c : all) {
-                if ((int64_t) aswaps.size() >= a_cap) break;
-                const int32_t slot = a_res[(size_t) c.layer * g.n_expert + c.out];
-                if (slot < 0) continue;
-
-                const bool x = !a_arena && src.has_resident(c.layer, c.in) && !src.has_resident(c.layer, c.out);
-                aswaps.push_back({c.layer, c.in, c.out, slot, multi_gpu ? stage_of(c.layer) : 0, (int64_t) aswaps.size(), x,
-                                  nullptr});
-            }
-        };
-        auto a_back = [&](int hi) {
-            AHome& h = ahomes[(size_t) hi];
-            bool any = false;
-            {
-                const hero::core::OnDevice on(h.dev);
-                for (const ASwap& w : aswaps) {
-                    if (w.home != hi || !w.exchange) continue;
-                    nib::guard_raw(w.layer, "the async adaptive tier's copy back (a_back)");
-                    if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(w.j, w.layer), h.cache->device_slot(w.slot),
-                                                              (size_t) hero::kernels::cpu::expert_layout().blob_bytes(w.layer),
-                                                              cudaMemcpyDeviceToHost, h.stream); e != cudaSuccess) {
-                        std::fprintf(stderr, "hero serve: adaptive tier: copy back of layer %d slot %d (CUDA%d) failed: %s\n",
-                                     (int) w.layer, (int) w.slot, h.dev, cudaGetErrorString(e));
-                        a_err = true;
-                    }
-                    any = true;
-                }
-            }
-            if (any) a_mark(h);
-        };
-        auto a_from = [&](const ASwap& w) -> const uint8_t* {
-            if (a_arena) {
-                const uint8_t* b = arena_src.blob_at(w.layer, w.in);
-                if (b == nullptr) {
-                    std::fprintf(stderr, "hero serve: adaptive tier: layer %d expert %d is not in the arena\n",
-                                 (int) w.layer, (int) w.in);
-                    a_err = true;
-                }
-                return b;
-            }
-            if (src.pinned(w.layer, w.in))
-                if (const uint8_t* b = src.resident_blob(w.layer, w.in)) return b;
-
-            uint8_t* bb = src.exchange_buffer(a_cap + w.j);
-            if (bb == nullptr || !src.copy_blob(w.layer, w.in, bb)) {
-                std::fprintf(stderr, "hero serve: adaptive tier: layer %d expert %d could not be read\n", (int) w.layer,
-                             (int) w.in);
-                a_err = true;
-                return nullptr;
-            }
-            return bb;
-        };
-        auto a_in_one = [&](const ASwap& w, const uint8_t* b) {
-            AHome& h = ahomes[(size_t) w.home];
-            const hero::core::OnDevice on(h.dev);
-            nib::guard_raw(w.layer, "the async adaptive tier's copy in (a_in_one)");
-            if (const cudaError_t e = cudaMemcpyAsync(h.cache->device_slot(w.slot), b,
-                                                      (size_t) hero::kernels::cpu::expert_layout().blob_bytes(w.layer),
-                                                      cudaMemcpyHostToDevice, h.stream); e != cudaSuccess) {
-                std::fprintf(stderr, "hero serve: adaptive tier: copy of layer %d into slot %d (CUDA%d) failed: %s\n",
-                             (int) w.layer, (int) w.slot, h.dev, cudaGetErrorString(e));
-                a_err = true;
-            }
-        };
-        auto a_choose = [&]() {
-            a_pick();
-            for (AHome& h : ahomes) h.used = false;
-            for (size_t hi = 0; hi < ahomes.size(); ++hi) a_back((int) hi);
-        };
-        auto a_copy_in = [&]() {
-            std::vector<uint8_t> used(ahomes.size(), 0);
-            for (size_t i = a_lo; i < a_hi; ++i) {
-                const ASwap& w = aswaps[i];
-                if (const uint8_t* b = a_from(w)) {
-                    a_in_one(w, b);
-                    used[(size_t) w.home] = 1;
-                }
-            }
-            for (size_t hi = 0; hi < ahomes.size(); ++hi)
-                if (used[hi]) a_mark(ahomes[hi]);
-        };
-        auto a_post_batch = [&]() {
-            a_lo = a_bi;
-            a_hi = a_batch > 0 ? std::min(aswaps.size(), a_bi + a_batch) : aswaps.size();
-            a_bi = a_hi;
-            ajob->post(a_copy_in);
-        };
-        auto a_stage_in = [&]() {
-            for (ASwap& w : aswaps) w.from = a_from(w);
-        };
-        auto a_in = [&](int hi) {
-            bool any = false;
-            for (const ASwap& w : aswaps)
-                if (w.home == hi && w.from != nullptr) {
-                    a_in_one(w, w.from);
-                    any = true;
-                }
-            if (any) a_mark(ahomes[(size_t) hi]);
-        };
-        auto a_ready = [&](bool wait) -> bool {
-            if (wait) ajob->wait();
-            else if (!ajob->idle()) return false;
-            for (AHome& h : ahomes)
-                if (h.used) {
-                    const hero::core::OnDevice on(h.dev);
-                    if (wait) { if (cudaEventSynchronize(h.ev) != cudaSuccess) a_err = true; }
-                    else if (const cudaError_t q = cudaEventQuery(h.ev); q == cudaErrorNotReady) return false;
-                    else if (q != cudaSuccess) a_err = true;
-                }
-            return true;
-        };
-
-        auto a_gap = [&](int st) {
-            if (!a_pl_idle || st < 0 || st >= (int) ahomes.size() || !a_pl_idle(st)) return;
-            ++a_gap_seq[(size_t) st];
-            if (a_back_due[(size_t) st]) {
-                a_back_due[(size_t) st] = 0;
-                a_back(st);
-            }
-            if (a_in_due[(size_t) st] && ajob->idle()) {
-                a_in_due[(size_t) st] = 0;
-                a_in(st);
-            }
-        };
-        auto a_picked = [&]() {
-            for (AHome& h : ahomes) h.used = false;
-            for (const ASwap& w : aswaps)
-                if (w.exchange) a_back_due[(size_t) w.home] = 1;
-            astate = AState::CopyBack;
-            for (int st = 0; st < (int) ahomes.size(); ++st) a_gap(st);
-        };
-
-        auto adapt_tick = [&](bool drain, bool count = true) -> bool {
-            if (!ajob) return true;
-            if (!drain && count) ++a_win;
-            const bool pl = (bool) a_pl_idle;
-            if (pl)
-                for (int st = 0; st < (int) ahomes.size(); ++st) a_gap(st);
-            for (;;) {
-                if (a_err.load()) return false;
-                switch (astate) {
-                case AState::Idle:
-                    if (drain || a_win - a_last < (int64_t) o.adapt_every) return true;
-                    a_last = a_win;
-                    ++a_rounds;
-                    a_t0 = Clock::now();
-                    a_usage = drive.d.usage;
-                    a_res = host_res;
-
-                    for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) drive.d.usage[i];
-                    for (float& v : drive.d.usage) v *= o.adapt_decay;
-                    if (a_inline) {
-                        const Clock::time_point tp0 = Clock::now();
-                        a_pick();
-                        a_pick_ms += std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
-                        for (AHome& h : ahomes) h.used = false;
-                        astate = AState::CopyBack;
-                        continue;
-                    }
-                    if (pl) {
-                        ajob->post(a_pick);
-                        astate = AState::Pick;
-                    } else {
-                        ajob->post(a_choose);
-                        astate = AState::CopyBack;
-                    }
-                    return true;
-                case AState::Pick:
-                    if (!ajob->idle()) {
-                        if (!drain) return true;
-                        ajob->wait();
-                    }
-                    a_picked();
-                    continue;
-                case AState::CopyBack: {
-                    if (a_due(a_back_due)) return true;
-                    if (!a_ready(drain)) return true;
-                    if (a_err.load()) return false;
-                    size_t k = 0;
-                    for (size_t i = 0; i < aswaps.size(); ++i) {
-                        const ASwap w = aswaps[i];
-                        const size_t out = (size_t) w.layer * g.n_expert + w.out;
-                        if (host_res[out] != w.slot) continue;
-                        if (w.exchange && !src.stage_exchange(w.layer, w.in, w.out, w.j)) {
-                            std::fprintf(stderr, "hero serve: adaptive tier: stage_exchange refused layer %d in %d out %d\n",
-                                         (int) w.layer, (int) w.in, (int) w.out);
-                            return false;
-                        }
-                        host_res[out] = hero::core::kNotResident;
-                        srcp->prefetch(w.layer, w.out);
-                        aswaps[k++] = w;
-                    }
-                    aswaps.resize(k);
-                    if (aswaps.empty()) {
-                        a_ms += std::chrono::duration<double, std::milli>(Clock::now() - a_t0).count();
-                        astate = AState::Idle;
-                        continue;
-                    }
-                    for (AHome& h : ahomes) h.used = false;
-                    if (pl) {
-                        a_res_dirty = true;
-                        for (const ASwap& w : aswaps) a_in_due[(size_t) w.home] = 1;
-                        ajob->post(a_stage_in);
-                    } else {
-                        res_upload();
-                        a_lo = a_hi = a_bi = 0;
-                        a_post_batch();
-                    }
-                    astate = AState::SwapIn;
-                    if (!drain) return true;
-                    continue;
-                }
-                case AState::SwapIn:
-                    if (a_due(a_in_due)) return true;
-                    if (!a_ready(drain || a_wait)) return true;
-                    if (a_err.load()) return false;
-                    for (size_t i = pl ? 0 : a_lo; i < (pl ? aswaps.size() : a_hi); ++i) {
-                        const ASwap& w = aswaps[i];
-                        host_res[(size_t) w.layer * g.n_expert + w.in] = w.slot;
-                        srcp->release(w.layer, w.in);
-                    }
-                    if (pl) a_res_dirty = true;
-                    else res_upload();
-                    a_swapped += pl ? (int64_t) aswaps.size() : (int64_t) (a_hi - a_lo);
-                    if (!pl && a_bi < aswaps.size()) {
-                        for (AHome& h : ahomes) h.used = false;
-                        a_post_batch();
-                        if (!drain) return true;
-                        continue;
-                    }
-                    if (pl)
-                        for (const ASwap& w : aswaps)
-                            if (w.exchange) {
-                                a_ram_due[(size_t) w.home] = 1;
-                                a_ram_mark[(size_t) w.home] = a_gap_seq[(size_t) w.home];
-                            }
-                    astate = AState::RamFence;
-                    continue;
-                case AState::RamFence:
-                    if (a_arena) {
-                        astate = AState::Commit;
-                        continue;
-                    }
-                    if (pl)
-                        for (size_t hi = 0; hi < ahomes.size(); ++hi)
-                            if (a_ram_due[hi] && a_gap_seq[hi] <= a_ram_mark[hi]) return true;
-                    std::fill(a_ram_due.begin(), a_ram_due.end(), (uint8_t) 0);
-                    astate = AState::Commit;
-                    if (src.exchange_rotation()) continue;
-                    ajob->post([&] { src.commit_copies(); });
-                    if (!drain) return true;
-                    continue;
-                case AState::Commit:
-                    if (!a_ready(drain)) return true;
-                    if (a_err.load()) return false;
-                    if (!a_arena) src.commit_flip();
-                    a_ms += std::chrono::duration<double, std::milli>(Clock::now() - a_t0).count();
-                    aswaps.clear();
-                    astate = AState::Idle;
-                    continue;
-                }
-            }
-        };
 
         auto adapt_quiesce = [&] {
             cudaDeviceSynchronize();
             apply_pending(true);
-            if (!adapt_tick(true)) {
-                a_err = true;
-                if (ajob) ajob->wait();
-                cudaDeviceSynchronize();
-            }
-        };
-
-        auto a_pl_settle = [&]() {
-            if (!ajob || !a_pl_idle) return;
-            ajob->wait();
-            bool idle = true;
-            for (int st = 0; st < (int) ahomes.size(); ++st) idle = idle && a_pl_idle(st);
-            if (idle) {
-                if (astate == AState::Pick) a_picked();
-                for (int st = 0; st < (int) ahomes.size(); ++st) a_gap(st);
-                if (a_res_dirty) res_upload();
-            } else {
-                std::fprintf(stderr, "hero serve: adaptive tier: a window is still in flight after the pipelined loop\n");
-                a_err = true;
-            }
-            a_pl_idle = nullptr;
-            a_res_dirty = false;
+            async_refill.drain();
         };
 
         auto save_profile = [&](const char* why) {
@@ -9473,8 +8509,7 @@ int main(int argc, char** argv) {
             std::vector<uint8_t> resident(host_res.size(), 0);
             for (size_t i = 0; i < host_res.size(); ++i) resident[i] = host_res[i] >= 0;
             for (const auto& p : pending) resident[(size_t) p.first] = 1;
-            if (astate == AState::SwapIn)
-                for (const ASwap& w : aswaps) resident[(size_t) w.layer * g.n_expert + w.in] = 1;
+            async_refill.mark_incoming(resident);
             std::string e;
             const auto ranked = hero::core::rank_learned_profile(g.n_layers, g.n_expert, resident, heat,
                                                                    profile_loaded);
@@ -9486,68 +8521,8 @@ int main(int argc, char** argv) {
             profile_saved_at = Clock::now();
         };
 
-        struct StdinShared {
-            std::atomic<bool> stop_req{false};
-            std::mutex mu;
-            std::condition_variable cv;
-            std::deque<std::string> lines;
-            bool eof = false;
-        };
-        const auto in_shared = std::make_shared<StdinShared>();
-        std::atomic<bool>& stop_req = in_shared->stop_req;
-        std::mutex& in_mu = in_shared->mu;
-        std::condition_variable& in_cv = in_shared->cv;
-        std::deque<std::string>& in_lines = in_shared->lines;
-        bool& in_eof = in_shared->eof;
-        std::thread([st = in_shared] {
-            hero::platform::name_this_thread("hero-stdin");
-            hero::aux_cpus::pin_current_thread();
-
-            std::string l, buf;
-            char chunk[4096];
-            auto getline_fd = [&](std::string& out) -> bool {
-                for (;;) {
-                    const size_t nlpos = buf.find('\n');
-                    if (nlpos != std::string::npos) {
-                        out.assign(buf, 0, nlpos);
-                        buf.erase(0, nlpos + 1);
-                        return true;
-                    }
-#if defined(_WIN32)
-                    const int n = _read(0, chunk, (unsigned) sizeof chunk);
-#else
-                    const ssize_t n = ::read(0, chunk, sizeof chunk);
-                    if (n < 0 && errno == EINTR) continue;
-#endif
-                    if (n <= 0) {
-                        if (buf.empty()) return false;
-                        out.swap(buf);
-                        buf.clear();
-                        return true;
-                    }
-                    buf.append(chunk, (size_t) n);
-                }
-            };
-            while (getline_fd(l)) {
-                if (!l.empty() && l.back() == '\r') l.pop_back();
-                if (l == "STOP") { st->stop_req.store(true); continue; }
-                std::lock_guard<std::mutex> lk(st->mu);
-                st->lines.push_back(l);
-                st->cv.notify_one();
-            }
-            std::lock_guard<std::mutex> lk(st->mu);
-            st->eof = true;
-            st->cv.notify_one();
-        }).detach();
-        auto next_line = [&](std::string& out) -> bool {
-            std::unique_lock<std::mutex> lk(in_mu);
-            in_cv.wait(lk, [&] { return !in_lines.empty() || in_eof; });
-            if (in_lines.empty()) return false;
-            out = std::move(in_lines.front());
-            in_lines.pop_front();
-            return true;
-        };
-        sp.should_stop = [&] { return stop_req.load(); };
+        const auto commands = hero::program::read_commands();
+        sp.should_stop = [&] { return commands->stopped(); };
 
         if (ram_adapt2.on && ram_adapt2.prompt_w > 0.0f) {
             ram_adapt2.seed.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
@@ -9676,7 +8651,7 @@ int main(int argc, char** argv) {
 
                         (long long) o.prefill_chunk, sp.stage_count(),
                         (long long) hero::prefill::Prefill::stream_all_min_tokens(),
-                        hero::prefill::Prefill::pipe_setting(),
+                        sp.pipe_setting(),
                         o.batch > 0 ? (" batch_slots=" + std::to_string(o.batch) +
                                        " slot_cache=" + std::to_string(o.prompt_cache > 0 ? 1 : 0) +
                                        " batch_groups=" + std::to_string(o.batch_groups)).c_str() : "");
@@ -9933,12 +8908,8 @@ int main(int argc, char** argv) {
         int admit_slot = -1;
         long long admit_max_new = 0;
         auto batch_on = [&] { for (const BSlot& b : bs) if (b.active) return true; return false; };
-        auto try_next_line = [&](std::string& out) -> bool {
-            std::lock_guard<std::mutex> lk(in_mu);
-            if (in_lines.empty()) return false;
-            out = std::move(in_lines.front());
-            in_lines.pop_front();
-            return true;
+        auto stop_slot = [&](int b) {
+            if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
         };
 
         static const bool slot_copy_direct = [] {
@@ -10147,9 +9118,9 @@ int main(int argc, char** argv) {
             drive.d.failed = false;
             apply_pending(false);
 
-            if (ajob && !in_prompt_read) {
+            if (async_refill.enabled() && !in_prompt_read) {
                 const Clock::time_point ta = Clock::now();
-                if (!adapt_tick(false)) {
+                if (!async_refill.tick(false)) {
                     std::printf("ERR an adaptive refill failed\n");
                     return false;
                 }
@@ -10166,7 +9137,7 @@ int main(int argc, char** argv) {
                     bt_stage_pool0[k] = stage_verifier((int) k).ms_pool;
                 }
                 bt_cpu_ent0 = drive.d.multi_entries; bt_off_ent0 = drive.d.offload_entries;
-                bt_a_rounds0 = a_rounds; bt_a_swapped0 = a_swapped;
+                bt_a_rounds0 = async_refill.rounds(); bt_a_swapped0 = async_refill.swapped();
             }
             const Clock::time_point w0 = Clock::now();
             if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
@@ -10180,7 +9151,7 @@ int main(int argc, char** argv) {
                 bool ok = true;
                 ~AdaptRun() { if (th.joinable()) th.join(); }
             } adapt_run;
-            if (!drive.d.usage.empty() && !ajob && !in_prompt_read && (++ba_window % o.adapt_every) == 0 && pending.empty())
+            if (!drive.d.usage.empty() && !async_refill.enabled() && !in_prompt_read && (++ba_window % o.adapt_every) == 0 && pending.empty())
                 adapt_run.th = std::thread([&] { adapt_run.ok = adapt(); });
 
             std::vector<int> keep(bs.size(), 0);
@@ -10286,10 +9257,10 @@ int main(int argc, char** argv) {
                     per_stage += sb;
                 }
                 char adapt_txt[160] = "";
-                if (!drive.d.usage.empty() && ajob)
+                if (!drive.d.usage.empty() && async_refill.enabled())
                     std::snprintf(adapt_txt, sizeof adapt_txt,
                                   "; adaptive tier (async): %lld rounds started, %lld experts swapped in",
-                                  (long long) (a_rounds - bt_a_rounds0), (long long) (a_swapped - bt_a_swapped0));
+                                  (long long) (async_refill.rounds() - bt_a_rounds0), (long long) (async_refill.swapped() - bt_a_swapped0));
                 else if (!drive.d.usage.empty())
                     std::snprintf(adapt_txt, sizeof adapt_txt, "; adaptive tier: %lld rounds, %lld experts swapped in",
                                   (long long) bt_adapt_rounds, (long long) bt_adapt_swaps);
@@ -10521,7 +9492,7 @@ int main(int argc, char** argv) {
             hero::program::batch_groups::PipeAdapt p;
             p.every = pipe_adapt_every;
             p.tier_on = !drive.d.usage.empty();
-            p.async_tier = (bool) ajob;
+            p.async_tier = async_refill.enabled();
             p.prompt_read = in_prompt_read;
             p.swaps_pending = !pending.empty();
             p.windows = pa_windows;
@@ -10748,7 +9719,7 @@ int main(int argc, char** argv) {
         for (;;) {
             line_drain_ms = 0.0;
             if (batch_on() || (piped && pipe_inflight())) {
-                if (!try_next_line(line)) {
+                if (!commands->next(line, false)) {
                     if (!(piped ? pump(true) : batch_step())) return 1;
                     continue;
                 }
@@ -10769,7 +9740,7 @@ int main(int argc, char** argv) {
                         std::fflush(stderr);
                     }
                 }
-            } else if (!next_line(line)) {
+            } else if (!commands->next(line, true)) {
                 break;
             }
 
@@ -10793,7 +9764,7 @@ int main(int argc, char** argv) {
                 continue;
             }
 
-            if (!adapt_tick(true)) {
+            if (!async_refill.tick(true)) {
                 std::printf("ERR an adaptive refill failed\n");
                 return 1;
             }
@@ -10850,7 +9821,7 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            stop_req.store(false);
+            commands->reset_stop();
             err.clear();
 
             if (line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0) {
@@ -11032,7 +10003,7 @@ int main(int argc, char** argv) {
                         continue;
                     }
 
-                    if (!kvg_ensure((int64_t) image.live.ids.size() + 256, adapt_quiesce)) {
+                    if (!kvg.ensure((int64_t) image.live.ids.size() + 256, adapt_quiesce)) {
                         refuse("the K/V cannot grow to the saved conversation: no VRAM is left", hero::core::SessionError::memory);
                         continue;
                     }
@@ -11165,7 +10136,7 @@ int main(int argc, char** argv) {
                 std::printf("ERR pcie_frac cannot override FULCRUM_PROFILE\n");
                 continue;
             }
-            hero::prefill::Prefill::set_pipe_request(req_pipe);
+            sp.set_pipe_request(req_pipe);
             std::vector<float> req_bias;
             std::string bias_error;
             if (req_bias_present && (o.batch > 0 ||
@@ -11339,9 +10310,9 @@ int main(int argc, char** argv) {
                              std::chrono::duration<double, std::milli>(Clock::now() - head_t0).count());
             }
             auto kv_quiesce = adapt_quiesce;
-            if (kvg.on) {
+            if (kvg.enabled()) {
 
-                if (!kvg_ensure(n + 256, kv_quiesce)) {
+                if (!kvg.ensure(n + 256, kv_quiesce)) {
                     std::printf("ERR the K/V cannot grow to this prompt: no VRAM is left\n");
                     std::fflush(stdout);
                     return 1;
@@ -11677,9 +10648,9 @@ int main(int argc, char** argv) {
                 }
             }
 
-            if (incoming && !kvg_ensure((int64_t) incoming->live.ids.size() + 256, kv_quiesce) &&
+            if (incoming && !kvg.ensure((int64_t) incoming->live.ids.size() + 256, kv_quiesce) &&
                 (hero::core::conversation_park_vram_release_all() == 0 ||
-                 !kvg_ensure((int64_t) incoming->live.ids.size() + 256, kv_quiesce))) {
+                 !kvg.ensure((int64_t) incoming->live.ids.size() + 256, kv_quiesce))) {
                 std::printf("ERR the K/V cannot grow to the parked conversation: no VRAM is left\n");
                 return 1;
             }
@@ -11785,11 +10756,11 @@ int main(int argc, char** argv) {
                 checks.erase(std::remove_if(checks.begin(), checks.end(), off_path), checks.end());
             live_ok = false;
 
-            if (kvg.on) {
+            if (kvg.enabled()) {
                 kv_quiesce();
 
                 static const bool hold_on = [] { const char* v = std::getenv("HERO_KV_GROW_HOLD"); return v != nullptr && std::atoi(v) != 0; }();
-                if (!kvg_trim(n + 256, hold_on ? conversations.longest_tokens() + 256 : 0)) {
+                if (!kvg.trim(n + 256, hold_on ? conversations.longest_tokens() + 256 : 0)) {
                     std::printf("ERR the K/V could not give its VRAM back to the expert cache\n");
                     std::fflush(stdout);
                     return 1;
@@ -11964,7 +10935,7 @@ int main(int argc, char** argv) {
                     return false;
                 };
                 while (f1 < N) {
-                    if (stop_req.load()) return fail("cancelled");
+                    if (commands->stopped()) return fail("cancelled");
 
                     while (l0 < N && l0 < f0 + 2 && l0 < f1 + 2) {
                         const Win& w = wins[l0];
@@ -12035,7 +11006,7 @@ int main(int argc, char** argv) {
                 std::vector<int32_t> win((size_t) S), outw((size_t) S), nxt((size_t) S);
                 pp_exact = true;
                 for (int64_t q = a; q < b;) {
-                    if (stop_req.load()) { e = "cancelled"; return false; }
+                    if (commands->stopped()) { e = "cancelled"; return false; }
                     pp_exact = false;
                     const int T = (int) std::min<int64_t>(S, b - q);
                     for (int t = 0; t < T; ++t) {
@@ -12240,7 +11211,7 @@ int main(int argc, char** argv) {
                         using hero::prefill::Prefill;
                         const ConvCheckpoint::PromptPlan& rp = resume_plan;
                         if (b0 == resume_plan_end && rp.from >= 0 && rp.from <= a0 && (a0 - rp.from) % rp.chunk == 0 &&
-                            rp.chunk <= sp.chunk() && Prefill::pipe_key(rp.pipe) == Prefill::pipe_key(Prefill::pipe_setting())) {
+                            rp.chunk <= sp.chunk() && Prefill::pipe_key(rp.pipe) == Prefill::pipe_key(sp.pipe_setting())) {
                             plan = rp;
                         } else {
                             std::fprintf(stderr, "hero prefill: the read going on at %lld is not the segment "
@@ -12256,10 +11227,10 @@ int main(int argc, char** argv) {
                             plan.from = a0;
                             plan.to = b0;
                             plan.lend = seg_lend;
-                            plan.pipe = hero::prefill::Prefill::pipe_setting();
+                            plan.pipe = sp.pipe_setting();
                             plan.single = b0 - a0 <= c;
                             plan.chunked = c < std::min(b0 - a0, sp.chunk());
-                            if (plan.chunked) hero::prefill::Prefill::log_plan(b0 - a0, c, sp.stage_count());
+                            if (plan.chunked) sp.log_plan(b0 - a0, c, sp.stage_count());
                         }
                     }
                 }
@@ -12482,9 +11453,7 @@ int main(int argc, char** argv) {
                                 read_ok = false;
                                 read_err = "the prompt read failed";
                             }
-                            done.store(true, std::memory_order_release);
-                            { std::lock_guard<std::mutex> lk(in_mu); }
-                            in_cv.notify_all();
+                            commands->finish_read(done);
                         });
                         struct ReadEnd {
                             std::thread& t;
@@ -12501,25 +11470,11 @@ int main(int argc, char** argv) {
                         while (!done.load(std::memory_order_acquire)) {
                             const bool decoding = pump_ok && (batch_on() || pipe_inflight());
                             if (decoding) pump_ok = pump(true);
-                            std::unique_lock<std::mutex> lk(in_mu);
-                            if (!decoding)
-                                in_cv.wait_for(lk, std::chrono::milliseconds(2), [&] {
-                                    return done.load(std::memory_order_acquire) || in_lines.size() != seen;
-                                });
-
-                            for (auto it = in_lines.begin(); it != in_lines.end();) {
-                                if (it->rfind("BSTOP ", 0) == 0) {
-                                    const int b = std::atoi(it->c_str() + 6);
-                                    if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
-                                    it = in_lines.erase(it);
-                                } else if (it->rfind("BYIELD ", 0) == 0 && want_yield.load() < 0) {
-                                    want_yield.store(std::atoi(it->c_str() + 7), std::memory_order_release);
-                                    it = in_lines.erase(it);
-                                } else {
-                                    ++it;
-                                }
-                            }
-                            seen = in_lines.size();
+                            seen = commands->controls(stop_slot, [&](int slot) {
+                                if (want_yield.load() >= 0) return false;
+                                want_yield.store(slot, std::memory_order_release);
+                                return true;
+                            }, decoding ? nullptr : &done, seen);
                         }
                         reader.join();
                         sp.stop_at_chunk = nullptr;
@@ -12629,21 +11584,10 @@ int main(int argc, char** argv) {
                     q = r;
                     if (q >= b0) continue;
                     int ys = -1;
-                    {
-                        std::lock_guard<std::mutex> lk(in_mu);
-                        for (auto it = in_lines.begin(); it != in_lines.end();) {
-                            if (it->rfind("BSTOP ", 0) == 0) {
-                                const int b = std::atoi(it->c_str() + 6);
-                                if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
-                                it = in_lines.erase(it);
-                            } else if (it->rfind("BYIELD ", 0) == 0) {
-                                ys = std::atoi(it->c_str() + 7);
-                                it = in_lines.erase(it);
-                            } else {
-                                ++it;
-                            }
-                        }
-                    }
+                    commands->controls(stop_slot, [&](int slot) {
+                        ys = slot;
+                        return true;
+                    });
                     if (ys >= 0 && give_way(ys, q, e)) return false;
 
                     if (pr_on) {
@@ -12684,7 +11628,7 @@ int main(int argc, char** argv) {
             };
             apply_pending(true);
             const auto drain_t0 = Clock::now();
-            const bool drained_ok = adapt_tick(true);
+            const bool drained_ok = async_refill.tick(true);
 
             serve_adapt_drain_ms = std::chrono::duration<double, std::milli>(Clock::now() - drain_t0).count();
             if (!drained_ok) {
@@ -12800,7 +11744,7 @@ int main(int argc, char** argv) {
             auto merge_from = [&](int64_t a0, int64_t to) -> int64_t {
                 if (!admit_merge_first_env() || admit_slot < 0 || max_new != 1 || batch_mtp || pipe) return -1;
                 if (to != n - 1 || to == turn_at || to == root_at || to == message_at || to == pin_at) return -1;
-                if (!req_imgs.empty() || kvg.on || peer.valid() || remote_caches || remote_opt || fs_swap) return -1;
+                if (!req_imgs.empty() || kvg.enabled() || peer.valid() || remote_caches || remote_opt || fs_swap) return -1;
                 if (std::getenv("HERO_LOGPOS") != nullptr) return -1;
                 if (host_res.empty() || !pending.empty() ||
                     std::any_of(host_res.begin(), host_res.end(), [](int32_t r) { return r < 0; }))
@@ -12855,7 +11799,7 @@ int main(int argc, char** argv) {
                     std::fflush(stdout);
                 }
                 if (!sp_ok) {
-                    if (yielded_at < 0 && (batch_fatal || !stop_req.load())) {
+                    if (yielded_at < 0 && (batch_fatal || !commands->stopped())) {
                         std::fprintf(stderr, "hero serve: %s\n", err.c_str());
                         std::printf("ERR %s\n", err.c_str());
 
@@ -12966,7 +11910,7 @@ int main(int argc, char** argv) {
             const DecSnap ds0 = dec_snap();
             double dt_run = 0, dt_commit = 0, dt_draft = 0;
             double dt_adapt_wait = 0, dt_adapt_join = 0;
-            const int64_t dt_sw0 = ajob ? a_swapped : adapt_nswaps;
+            const int64_t dt_sw0 = async_refill.enabled() ? async_refill.swapped() : adapt_nswaps;
             int64_t dec_windows = 0, dec_T = 0;
             const int64_t decode_hits0 = drive.d.cache_hits;
 
@@ -12994,26 +11938,11 @@ int main(int argc, char** argv) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
-                struct PW {
-                    int T = 0, seq = 0;
-                    int64_t p = 0;
-                    int32_t tok[8] = {};
-                    float prob[8] = {};
-                    float p_on = 0.0f;
-
-                    bool ready = false, launched = false, finished = false, s1 = false, s1_done = false;
-                    int fr = 0;
-                    bool fl = false;
-                    uint32_t com = 0;
-                    bool spec = false;
-                    bool made = false;
-                    bool sfx = false;
-                    int sfx_match = 0;
-                };
-
-                auto VF = [&](int st, const PW& w) -> hero::core::Verifier& { return stage_ver_p(st, w.seq & 1); };
-                auto V1 = [&](const PW& w) -> hero::core::Verifier& { return *PV[1][w.seq & 1]; };
-                auto SDf = [&](const PW& w) { return (void*) PSD[w.seq & 1]; };
+                using hero::program::PipelineWindow;
+                using hero::program::DraftChain;
+                auto VF = [&](int st, const PipelineWindow& w) -> hero::core::Verifier& { return stage_ver_p(st, w.seq & 1); };
+                auto V1 = [&](const PipelineWindow& w) -> hero::core::Verifier& { return *PV[1][w.seq & 1]; };
+                auto SDf = [&](const PipelineWindow& w) { return (void*) PSD[w.seq & 1]; };
                 const float theta = pl_theta;
                 const int force_miss = pl_force_miss;
                 static const bool pl_log = pipe_dbg_env("HERO_PIPELINE_LOG") != nullptr;
@@ -13030,13 +11959,12 @@ int main(int argc, char** argv) {
                            cudaEventRecord(sn.ev[q], sn.side) == cudaSuccess &&
                            (cudaStreamQuery(sn.side), true);
                 };
-                PW A, B, D;
+                PipelineWindow A, B, D;
                 bool doomed = false;
-                PW undo_w;
+                PipelineWindow undo_w;
                 int undo_keep = 0;
                 int32_t undo_ple[2] = {-1, -1};
-                int chain_kind = 0;
-                bool early_used = false;
+                DraftChain chain = DraftChain::Idle;
                 bool b_done = false;
                 int chain_n = 0;
                 int64_t pl_spec = 0, pl_on = 0, pl_undo = 0, pl_gate = 0, pl_fm = 0;
@@ -13045,7 +11973,7 @@ int main(int argc, char** argv) {
                 A.T = 1;
                 A.p = p;
                 A.tok[0] = x;
-                A.ready = true;
+                A.prepare();
                 drive.d.layers = 0;
                 drive.d.experts = 0;
                 drive.d.failed = false;
@@ -13059,10 +11987,7 @@ int main(int argc, char** argv) {
                     hero::core::diag_pipeline_fn().store(nullptr);
                     hero::core::release_gpu_waits(stderr);
                     if (pl_adapt_thr.joinable()) pl_adapt_thr.join();
-                    if (ajob) {
-                        ajob->wait();
-                        a_pl_idle = nullptr;
-                    }
+                    async_refill.cancel_pipeline();
                     std::printf("ERR %s\n", m.c_str());
                     std::fflush(stdout);
                     return 1;
@@ -13078,18 +12003,17 @@ int main(int argc, char** argv) {
                                   std::chrono::duration<double, std::milli>(Clock::now() - pl_tr0).count(), ev, seq, x0, x1);
                     pl_trace += b;
                 };
-                auto pump0 = [&](PW& w) -> bool {
-                    if (!w.fl) return true;
-                    hero::core::Verifier& v = VF(w.fr, w);
+                auto pump0 = [&](PipelineWindow& w) -> bool {
+                    if (!w.front_running()) return true;
+                    hero::core::Verifier& v = VF(w.stage(), w);
 
                     static const bool doom_skip = [] { const char* e = pipe_dbg_env("HERO_PIPELINE_DOOM_SKIP"); return e == nullptr || std::atoi(e) != 0; }();
                     const bool skip = doom_skip && doomed && &w == &D;
                     if (v.service(skip ? nullptr : &drive_pool_split, SDf(w), err) < 0) return false;
                     if (v.done(err)) {
                         if (!v.pl_finish(nullptr, err)) return false;
-                        w.fl = false;
-                        if (++w.fr == pl_nf) w.finished = true;
-                        tre("F0", w.seq, w.fr, w.spec);
+                        if (!w.finish_front(pl_nf)) { err = "invalid pipeline stage completion"; return false; }
+                        tre("F0", w.seq, w.stage(), w.spec);
                     }
                     return err.empty();
                 };
@@ -13104,7 +12028,7 @@ int main(int argc, char** argv) {
                 };
 
                 auto make_b = [&](const int32_t* oc, const float* op, int base, int avail, float pa) {
-                    B = PW{};
+                    B = PipelineWindow{};
                     if (base >= avail) return;
                     B.seq = A.seq + 1;
                     B.p = A.p + A.T;
@@ -13116,8 +12040,7 @@ int main(int argc, char** argv) {
                     }
                     B.p_on = pa * op[base];
                     if (force_miss > 0 && ++pl_fm % force_miss == 0) B.tok[0] = B.tok[0] == 0 ? 1 : 0;
-                    B.ready = true;
-                    B.made = true;
+                    B.prepare();
                 };
 
                 std::vector<cudaEvent_t> fence_ev((size_t) n_stages, nullptr), exch_ev((size_t) n_stages, nullptr);
@@ -13174,7 +12097,7 @@ int main(int argc, char** argv) {
                     exch_wait = true;
                 };
 
-                if (ajob) a_pl_idle = [&](int st) { return !PV[st][0]->in_flight() && !PV[st][1]->in_flight(); };
+                if (async_refill.enabled()) async_refill.set_pipeline([&](int st) { return !PV[st][0]->in_flight() && !PV[st][1]->in_flight(); });
                 double a_poll_ms = 0.0;
                 auto pl_adapt = [&]() -> bool {
                     if (pl_adapt_thr.joinable() && pl_adapt_done.load()) {
@@ -13197,7 +12120,7 @@ int main(int argc, char** argv) {
                     const char* v = pipe_dbg_env("HERO_PIPELINE_LOOKUP_PON");
                     return v ? (float) std::atof(v) : 0.75f;
                 }();
-                auto pick_lookup = [&](PW& w, const int32_t* chain0) {
+                auto pick_lookup = [&](PipelineWindow& w, const int32_t* chain0) {
                     if (o.suffix_draft <= 0 || w.seq == 0) return;
                     const int k = sfx.propose(2 * S - 1, pl_sbuf.data());
                     const int match = sfx.last_match();
@@ -13213,28 +12136,33 @@ int main(int argc, char** argv) {
                     w.sfx_match = match;
                     const int rest = k - (w.T - 1);
                     if (&w == &A && rest >= 1 && pl_lookup_pon > 0.0f && !b_done) {
-                        B = PW{};
+                        B = PipelineWindow{};
                         B.seq = A.seq + 1;
                         B.p = A.p + A.T;
                         B.T = std::min(S, rest);
                         for (int i = 0; i < B.T; ++i) B.tok[i] = pl_sbuf[(size_t) (A.T - 1 + i)];
                         for (int i = 1; i < B.T; ++i) B.prob[i - 1] = 1.0f;
                         B.p_on = pl_lookup_pon;
-                        B.ready = true;
-                        B.made = true;
+                        B.prepare();
                         b_done = true;
                         tre("CD", A.seq + 1, 3, (int) (1000.0f * B.p_on));
                     }
+                };
+                auto prepare_restart = [&](int available) {
+                    const auto* tokens = mtp.chain_tok();
+                    const auto* probs = mtp.chain_prob();
+                    A.T = t_rule(probs, 0, std::min(available, S_mtp - 1));
+                    for (int i = 1; i < A.T; ++i) {
+                        A.tok[i] = tokens[i - 1];
+                        A.prob[i - 1] = probs[i - 1];
+                    }
+                    pick_lookup(A, tokens);
+                    return A.prepare();
                 };
                 const Clock::time_point pl_t0 = Clock::now();
                 for (int st = 0; st < 2; ++st)
                     for (int par = 0; par < 2; ++par) g_pl_diag.v[st][par] = PV[st][par];
                 hero::core::diag_pipeline_fn().store(&pl_diag_print);
-                auto pw_bits = [](const PW& w) {
-                    return (w.ready ? 1 : 0) | (w.launched ? 2 : 0) | (w.finished ? 4 : 0) | (w.com != 0 ? 8 : 0) |
-                           (w.s1 ? 16 : 0) | (w.s1_done ? 32 : 0);
-                };
-
                 double cls_ms[2] = {0, 0}, cls_tok[2] = {0, 0}, cls_n[2] = {0, 0};
                 int64_t cal_n[10] = {}, cal_on[10] = {};
                 double last_verdict = 0.0;
@@ -13251,37 +12179,37 @@ int main(int argc, char** argv) {
                 while (true) {
                     g_pl_diag.iters.fetch_add(1, std::memory_order_relaxed);
                     g_pl_diag.a_seq.store(A.seq, std::memory_order_relaxed);
-                    g_pl_diag.a_bits.store(pw_bits(A), std::memory_order_relaxed);
-                    g_pl_diag.b_bits.store(pw_bits(B), std::memory_order_relaxed);
-                    g_pl_diag.d_bits.store(pw_bits(D), std::memory_order_relaxed);
-                    g_pl_diag.chain_kind.store(chain_kind, std::memory_order_relaxed);
+                    g_pl_diag.a_bits.store(A.diagnostic_bits(), std::memory_order_relaxed);
+                    g_pl_diag.b_bits.store(B.diagnostic_bits(), std::memory_order_relaxed);
+                    g_pl_diag.d_bits.store(D.diagnostic_bits(), std::memory_order_relaxed);
+                    g_pl_diag.chain_kind.store(int(chain), std::memory_order_relaxed);
                     g_pl_diag.chain_live.store(mtp.chain_live() ? 1 : 0, std::memory_order_relaxed);
                     g_pl_diag.doomed.store(doomed ? 1 : 0, std::memory_order_relaxed);
                     g_pl_diag.ending.store(ending ? 1 : 0, std::memory_order_relaxed);
 
-                    if (ajob && astate != AState::Idle) {
+                    if (!async_refill.idle()) {
                         const double t = ms_now();
                         if (t - a_poll_ms >= 0.5) {
                             a_poll_ms = t;
-                            if (!adapt_tick(false, false)) return die("an adaptive refill failed");
+                            if (!async_refill.tick(false, false)) return die("an adaptive refill failed");
                         }
                     }
 
                     if ((doomed && !pump0(D)) || !pump0(A) || !pump0(B)) return die(err);
-                    if (A.s1 && !A.s1_done) {
+                    if (A.tail_running()) {
                         hero::core::Verifier& v = V1(A);
                         if (v.service(&drive_pool_split, SDf(A), err) < 0) return die(err);
                         if (v.done(err)) {
                             if (!v.pl_finish(outp.data(), err)) return die(err);
-                            A.s1_done = true;
+                            if (!A.finish_tail()) return die("invalid pipeline completion");
                             tre("F1", A.seq, A.T);
                         } else if (!err.empty()) return die(err);
                     }
                     if (drive.d.failed) return die(drive.d.fail ? drive.d.fail : "the expert pool failed");
 
-                    if (doomed && !D.fl) {
+                    if (doomed && !D.front_running()) {
                         for (int st = 0; st < pl_nf; ++st) {
-                            if ((undo_w.com & (1u << st)) == 0) continue;
+                            if (!undo_w.committed(st)) continue;
                             PlSnap& sn = pl_snaps[(size_t) st];
                             {
                                 const hero::core::OnDevice on(sn.dev);
@@ -13304,10 +12232,10 @@ int main(int argc, char** argv) {
                         continue;
                     }
 
-                    if (chain_kind != 0) {
+                    if (chain != DraftChain::Idle) {
                         const int k_ready = mtp.chain_outputs_ready(err);
                         if (k_ready < 0) return die(err);
-                        if (chain_kind == 2 && !early_used) {
+                        if (chain == DraftChain::Restart && !A.ready()) {
 
                             const int k = k_ready;
                             bool decided = k >= S_mtp - 1;
@@ -13315,14 +12243,7 @@ int main(int argc, char** argv) {
                                 for (int j = 0; j < k; ++j)
                                     if (mtp.chain_prob()[j] < (float) req_spec_min_p) { decided = true; break; }
                             if (decided) {
-                                A.T = t_rule(mtp.chain_prob(), 0, std::min(k, S_mtp - 1));
-                                for (int i = 1; i < A.T; ++i) {
-                                    A.tok[i] = mtp.chain_tok()[i - 1];
-                                    A.prob[i - 1] = mtp.chain_prob()[i - 1];
-                                }
-                                pick_lookup(A, mtp.chain_tok());
-                                A.ready = true;
-                                early_used = true;
+                                if (!prepare_restart(k)) return die("invalid pipeline proposal");
                                 tre("CE", A.seq, A.T);
                             }
                         }
@@ -13331,17 +12252,9 @@ int main(int argc, char** argv) {
                         const int k = r == 1 ? chain_n : k_ready;
                         const int32_t* oc = mtp.chain_tok();
                         const float* op = mtp.chain_prob();
-                        if (r == 1 && chain_kind == 2 && !early_used) {
-                            A.T = t_rule(op, 0, std::min(chain_n, S_mtp - 1));
-                            for (int i = 1; i < A.T; ++i) {
-                                A.tok[i] = oc[i - 1];
-                                A.prob[i - 1] = op[i - 1];
-                            }
-                            pick_lookup(A, oc);
-                            A.ready = true;
-                            early_used = true;
-                        }
-                        if (!b_done && (chain_kind == 1 || early_used)) {
+                        if (r == 1 && chain == DraftChain::Restart && !A.ready() && !prepare_restart(chain_n))
+                            return die("invalid pipeline proposal");
+                        if (!b_done && (chain == DraftChain::Continue || A.ready())) {
                             const int base = A.T - 1;
                             bool decided = r == 1 || k >= base + S_mtp;
                             if (!decided && k > base + 1 && req_spec_min_p > 0.0)
@@ -13349,7 +12262,7 @@ int main(int argc, char** argv) {
                                     if (op[j] < (float) req_spec_min_p) { decided = true; break; }
                             if (decided) {
                                 float pa = 1.0f;
-                                if (chain_kind == 1) {
+                                if (chain == DraftChain::Continue) {
 
                                     bool agree = true;
                                     for (int i = 0; i + 1 < A.T; ++i) {
@@ -13362,29 +12275,28 @@ int main(int argc, char** argv) {
                                 }
                                 if (!A.sfx) make_b(oc, op, base, k, pa);
 
-                                if (B.ready && B.p_on >= theta && pl_prestage && !VF(0, B).in_flight() && !doomed) {
+                                if (B.ready() && B.p_on >= theta && pl_prestage && !VF(0, B).in_flight() && !doomed) {
                                     int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
                                     for (int i = 0; i < A.T; ++i) { prev[0] = prev[1]; prev[1] = A.tok[i]; }
                                     if (!VF(0, B).prestage(B.T, B.tok, B.p, prev, err)) return die(err);
                                 }
                                 b_done = true;
-                                tre("CD", A.seq, chain_kind, (int) (1000.0f * B.p_on));
+                                tre("CD", A.seq, int(chain), (int) (1000.0f * B.p_on));
                                 if (pl_log)
                                     std::fprintf(stderr, "hero pipeline: chain %d for p=%lld T=%d: B T=%d p_on %.3f (%d "
-                                                         "outputs)\n", chain_kind, (long long) A.p, A.T, B.T, B.p_on, k);
+                                                         "outputs)\n", int(chain), (long long) A.p, A.T, B.T, B.p_on, k);
                             }
                         }
-                        if (r == 1) chain_kind = 0;
+                        if (r == 1) chain = DraftChain::Idle;
                     }
 
-                    if (A.ready && !A.fl && A.fr < pl_nf && !doomed) {
-                        const int st = A.fr;
+                    if (A.can_start_front() && !doomed) {
+                        const int st = A.stage();
                         if (st == 0 && A.p + A.T > o.max_context) { ending = true; continue; }
-                        if (ajob && st == 0) a_gap(0);
+                        if (async_refill.enabled() && st == 0) async_refill.service_gap(0);
                         if (!snap_take(st, A.seq)) return die("the GDN snapshot failed");
                         if (!VF(st, A).pl_launch(A.T, A.tok, A.p, err)) return die(err);
-                        A.fl = true;
-                        if (st == 0) A.launched = true;
+                        if (!A.start_front()) return die("invalid pipeline launch");
                         tre("L0", A.seq, A.T, st);
                     }
 
@@ -13392,10 +12304,10 @@ int main(int argc, char** argv) {
                         const char* v = pipe_dbg_env("HERO_PIPELINE_SPEC_DEPTH");
                         return v ? std::max(1, std::atoi(v)) : 1 << 20;
                     }();
-                    if (B.ready && !B.fl && B.fr < pl_nf && B.fr < pl_spec_depth && A.fr > B.fr && !doomed) {
-                        const int st = B.fr;
+                    if (B.can_start_front() && B.stage() < pl_spec_depth && A.stage() > B.stage() && !doomed) {
+                        const int st = B.stage();
                         if (st > 0 || (B.p_on >= theta && B.p + B.T <= o.max_context)) {
-                            if (ajob && st == 0) a_gap(0);
+                            if (async_refill.enabled() && st == 0) async_refill.service_gap(0);
                             PlSnap& sn = pl_snaps[(size_t) st];
                             cudaStream_t cs = pl_stream[(size_t) st];
                             {
@@ -13412,34 +12324,31 @@ int main(int argc, char** argv) {
                             if (!VF(st, A).pl_commit_async(A.T, err) || !snap_take(st, B.seq) ||
                                 !VF(st, B).pl_launch(B.T, B.tok, B.p, err))
                                 return die(err.empty() ? std::string("the GDN snapshot failed") : err);
-                            A.com |= 1u << st;
-                            B.fl = true;
+                            if (!A.record_commit(st) || !B.start_front()) return die("invalid speculative handoff");
                             if (st == 0) {
-                                B.launched = true;
                                 B.spec = true;
                                 ++pl_spec;
                             }
                             tre("L0", B.seq, B.T, 10 + st);
                         } else {
-                            B.ready = false;
+                            if (!B.gate()) return die("invalid speculative gate");
                             ++pl_gate;
                         }
                     }
 
-                    if (A.finished && !A.s1) {
-                        if (chain_kind == 1 && !B.ready) ++pl_late;
-                        if (ajob) a_gap(1);
+                    if (A.can_start_tail()) {
+                        if (chain == DraftChain::Continue && !B.ready()) ++pl_late;
+                        if (async_refill.enabled()) async_refill.service_gap(1);
                         if (!V1(A).pl_launch(A.T, A.tok, A.p, err)) return die(err);
-                        A.s1 = true;
+                        if (!A.start_tail()) return die("invalid tail launch");
                         tre("L1", A.seq, A.T);
                     }
 
-                    if (!A.s1_done) continue;
+                    if (!A.verified()) continue;
 
-                    while (chain_kind != 0 && mtp.chain_live())
+                    while (chain != DraftChain::Idle && mtp.chain_live())
                         if (mtp.chain_poll(err) < 0) return die(err);
-                    if (chain_kind != 0 && !B.launched && !B.made) B = PW{};
-                    chain_kind = 0;
+                    chain = DraftChain::Idle;
                     const int a = fulcrum::accepted_drafts({A.tok, size_t(A.T)}, outp);
                     if (!V1(A).pl_commit_async(a + 1, err)) return die(err);
                     for (int i = 0; i <= a; ++i) consumed.push_back(A.tok[i]);
@@ -13463,16 +12372,16 @@ int main(int argc, char** argv) {
                     std::fflush(stdout);
                     if (nf) finish = "nonfinite";
                     else if (eos) finish = "stop";
-                    else if (stop_req.load()) finish = "cancel";
-                    const bool last = nf || eos || produced_n >= max_new || stop_req.load();
-                    const bool on = !nf && B.launched && a == A.T - 1 && B.tok[0] == outp[(size_t) A.T - 1];
-                    if (B.made) {
-                        const bool would = a == A.T - 1 && B.tok[0] == outp[(size_t) A.T - 1];
+                    else if (commands->stopped()) finish = "cancel";
+                    const bool last = nf || eos || produced_n >= max_new || commands->stopped();
+                    const bool would = A.matches(B, a, outp[(size_t) A.T - 1]);
+                    const bool on = !nf && B.launched() && would;
+                    if (B.proposed()) {
                         const int bin = std::min(9, std::max(0, (int) (B.p_on * 10.0f)));
                         cal_n[bin] += 1;
                         cal_on[bin] += would ? 1 : 0;
                     }
-                    tre("V", A.seq, a, on ? 1 : (B.launched ? -1 : 0));
+                    tre("V", A.seq, a, on ? 1 : (B.launched() ? -1 : 0));
                     {
                         const double now = ms_now();
                         const int c = A.spec ? 1 : 0;
@@ -13485,8 +12394,8 @@ int main(int argc, char** argv) {
                     }
                     if (pl_log)
                         std::fprintf(stderr, "hero pipeline: verdict p=%lld T=%d a=%d B %s%s (B front %d%s, A com %x) out",
-                                     (long long) A.p, A.T, a, B.launched ? "launched" : B.ready ? "ready" : "none",
-                                     on ? " ON" : "", B.fr, B.fl ? "+" : "", A.com);
+                                     (long long) A.p, A.T, a, B.launched() ? "launched" : B.ready() ? "ready" : "none",
+                                     on ? " ON" : "", B.stage(), B.front_running() ? "+" : "", A.committed());
                     if (pl_log) {
                         for (int i = 0; i <= a; ++i) std::fprintf(stderr, " %d", (int) outp[(size_t) i]);
                         std::fprintf(stderr, "\n");
@@ -13494,7 +12403,7 @@ int main(int argc, char** argv) {
                     x = outp[(size_t) a];
                     p = A.p + a + 1;
                     pcie_auto_step(req_pcie_frac);
-                    if (!last && !ajob && !pl_adapt()) return die("an adaptive refill failed");
+                    if (!last && !async_refill.enabled() && !pl_adapt()) return die("an adaptive refill failed");
                     if (on && !last) {
                         ++pl_on;
 
@@ -13502,37 +12411,35 @@ int main(int argc, char** argv) {
                         chain_n = std::min(hero::kernels::kVerifyMaxT - 1, B.T + S_mtp - 1);
                         if (!mtp.chain_launch(A.T, outp.data(), A.p, a, B.tok + 1, B.T - 1, chain_n, chain_n, err))
                             return die(err);
-                        chain_kind = 1;
+                        chain = DraftChain::Continue;
                         tre("CL", A.seq, 1);
-                        early_used = false;
                         b_done = false;
 
                         for (int st = 0; st < pl_nf; ++st)
-                            if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(A.T, err)) return die(err);
+                            if (!A.committed(st) && !VF(st, A).pl_commit_async(A.T, err)) return die(err);
                         A = B;
-                        B = PW{};
+                        B = PipelineWindow{};
                     } else {
 
                         for (int st = 0; st < pl_nf; ++st)
-                            if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(a + 1, err)) return die(err);
-                        if (B.launched) {
+                            if (!A.committed(st) && !VF(st, A).pl_commit_async(a + 1, err)) return die(err);
+                        if (B.launched()) {
                             doomed = true;
                             D = B;
                             undo_w = A;
                             undo_keep = a + 1;
                         }
 
-                        B = PW{};
+                        B = PipelineWindow{};
                         if (!last) {
                             mtp.set_source_R(V1(A).final_R(0));
                             chain_n = hero::kernels::kVerifyMaxT - 1;
                             if (!mtp.chain_launch(A.T, outp.data(), A.p, a, nullptr, 0, chain_n, chain_n, err))
                                 return die(err);
-                            chain_kind = 2;
+                            chain = DraftChain::Restart;
                             tre("CL", A.seq, 2);
-                            early_used = false;
                             b_done = false;
-                            PW nA;
+                            PipelineWindow nA;
                             nA.seq = A.seq + 1;
                             nA.p = A.p + a + 1;
                             nA.tok[0] = outp[(size_t) a];
@@ -13540,7 +12447,7 @@ int main(int argc, char** argv) {
                         }
                     }
 
-                    if (!last && ajob && !adapt_tick(false)) return die("an adaptive refill failed");
+                    if (!last && async_refill.enabled() && !async_refill.tick(false)) return die("an adaptive refill failed");
                     if (last) ending = true;
                 }
                 pl_drain();
@@ -13549,7 +12456,7 @@ int main(int argc, char** argv) {
                 adapt_fence = nullptr;
                 if (exch_wait) pl_release();
 
-                a_pl_settle();
+                async_refill.settle_pipeline();
                 for (cudaEvent_t ev : fence_ev) if (ev) cudaEventDestroy(ev);
                 for (cudaEvent_t ev : exch_ev) if (ev) cudaEventDestroy(ev);
                 if (pl_trace_path != nullptr && !pl_trace.empty()) {
@@ -13685,7 +12592,7 @@ int main(int argc, char** argv) {
                     return e != nullptr ? std::max(0, std::atoi(e)) : 0;
                 }();
                 if (ram_adapt_n > 0 && ram_adapt2.on && !first_window && !drive.d.usage.empty() && pending.empty() &&
-                    (!ajob || astate == AState::Idle) && src.complement_ready() && !multi_gpu && !peer.valid() &&
+                    async_refill.idle() && src.complement_ready() && !multi_gpu && !peer.valid() &&
                     !remote_opt && o.batch == 0) {
 
                     ram_adapt2.installed += src.ram_install(host_res.data(), g.n_expert);
@@ -13751,7 +12658,7 @@ int main(int argc, char** argv) {
                     }
                 } else
                 if (ram_adapt_n > 0 && !first_window && !drive.d.usage.empty() && pending.empty() &&
-                    (!ajob || astate == AState::Idle) && src.complement_ready() && !multi_gpu && !peer.valid() &&
+                    async_refill.idle() && src.complement_ready() && !multi_gpu && !peer.valid() &&
                     !remote_opt && o.batch == 0) {
 
                     constexpr float kRamAdaptRouted = 2.0f, kRamAdaptUnused = 0.5f;
@@ -13786,7 +12693,7 @@ int main(int argc, char** argv) {
                         if (file_left > 0) { --file_left; src.replace_resident(x.layer, x.in, x.out); }
                     }
                 }
-                if (!adapt_tick(false)) {
+                if (!async_refill.tick(false)) {
                     std::printf("ERR an adaptive refill failed\n");
                     return 1;
                 }
@@ -13801,8 +12708,8 @@ int main(int argc, char** argv) {
                                cudaMemcpyHostToDevice);
                 }
 
-                if (kvg.on && p + T + 64 > kvg.cells &&
-                    !kvg_ensure(p + T + 64, adapt_quiesce)) {
+                if (kvg.enabled() && p + T + 64 > kvg.cells() &&
+                    !kvg.ensure(p + T + 64, adapt_quiesce)) {
                     std::printf("ERR the K/V cannot grow: no VRAM is left\n");
                     return 1;
                 }
@@ -13843,7 +12750,7 @@ int main(int argc, char** argv) {
                 std::thread adapt_thr;
                 bool adapt_ok = true;
 
-                if (!drive.d.usage.empty() && !ajob && ((rounds + 1) % o.adapt_iv(rounds)) == 0)
+                if (!drive.d.usage.empty() && !async_refill.enabled() && ((rounds + 1) % o.adapt_iv(rounds)) == 0)
                     adapt_thr = std::thread([&] { hero::platform::name_this_thread("hero-adapt"); hero::aux_cpus::pin_current_thread(); adapt_ok = adapt(); });
                 if (!ver.commit(a + 1, err)) {
                     if (adapt_thr.joinable()) adapt_thr.join();
@@ -13921,13 +12828,13 @@ int main(int argc, char** argv) {
                     const double asw_ms = std::chrono::duration<double, std::milli>(Clock::now() - taw0).count();
                     const auto act = asw.window(asw_ms, asw_wait_ms, a + 1);
                     if (act == hero::core::AdaptAsyncSelf::Action::ToAsync) {
-                        ajob = std::make_unique<JobThread>();
+                        async_refill.enable();
                         std::fprintf(stderr, "hero serve: adaptive tier: the swaps held the windows up by %.1f%% (%.2f ms per "
                                              "token): trying the asynchronous tier for a while\n",
                                      100.0 * asw.wait_fraction(), asw.measure_ms_per_token());
                     } else if (act == hero::core::AdaptAsyncSelf::Action::ToBlocking) {
                         adapt_quiesce();
-                        ajob.reset();
+                        async_refill.disable();
                         std::fprintf(stderr, "hero serve: adaptive tier: the asynchronous tier was slower (%.2f against "
                                              "%.2f ms per token): back to the blocking tier for this session\n",
                                      asw.trial_ms_per_token(), asw.measure_ms_per_token());
@@ -13954,7 +12861,7 @@ int main(int argc, char** argv) {
                     policy.observe_chain(T_mtp, chain_n, a, cm,
                                          std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
                 if (eos) { finish = "stop"; break; }
-                if (stop_req.load()) { finish = "cancel"; break; }
+                if (commands->stopped()) { finish = "cancel"; break; }
                 x = outv[(size_t) a];
                 p += a + 1;
             }
@@ -13981,7 +12888,7 @@ int main(int argc, char** argv) {
                                  (d1.run - ds0.run) / w, (d1.host - ds0.host) / w, dt_commit / w, dt_draft / w,
                                  dt_adapt_join / w, dt_other / w, (d1.misses - ds0.misses) / (w * L),
                                  (d1.entries - ds0.entries) / (w * L), (d1.hits - ds0.hits) / (w * L),
-                                 (d1.pcie - ds0.pcie) / (w * L), (double) ((ajob ? a_swapped : adapt_nswaps) - dt_sw0) / w);
+                                 (d1.pcie - ds0.pcie) / (w * L), (double) ((async_refill.enabled() ? async_refill.swapped() : adapt_nswaps) - dt_sw0) / w);
                 } else {
                     std::fprintf(stderr, "hero decode timing: %lld windows, avg T %.2f, %.2f tokens/window, %.2f ms/window = "
                                          "verify %.2f (GPU-reach wait %.2f + per-layer host %.2f [plan %.2f actq %.2f jobs %.2f "
@@ -13992,7 +12899,7 @@ int main(int argc, char** argv) {
                                  (d1.actq - ds0.actq) / w, (d1.jobs - ds0.jobs) / w, (d1.run - ds0.run) / w,
                                  (d1.host - ds0.host) / w, dt_commit / w, dt_draft / w, (d1.misses - ds0.misses) / (w * L),
                                  (d1.entries - ds0.entries) / (w * L), (d1.hits - ds0.hits) / (w * L), (d1.pcie - ds0.pcie) / (w * L),
-                                 dt_adapt_wait / w, dt_adapt_join / w, (double) ((ajob ? a_swapped : adapt_nswaps) - dt_sw0) / w);
+                                 dt_adapt_wait / w, dt_adapt_join / w, (double) ((async_refill.enabled() ? async_refill.swapped() : adapt_nswaps) - dt_sw0) / w);
                 }
                 if (aov)
                     std::fprintf(stderr, "hero decode adapt overlap: %lld windows took swaps still landing, a layer waited %.2f ms in all so far\n",
@@ -14322,17 +13229,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "hero serve: resident RAM: %lld experts moved in in place of unused ones, %lld of "
                                      "them out of a stage buffer (HERO_RAM_ADAPT)\n", (long long) src.ram_adapts(),
                                      (long long) src.ram_staged());
-            if (ajob)
-                std::fprintf(stderr, "hero serve: asynchronous adaptive tier: %lld rounds, %lld experts swapped in, "
-                                     "%.1f ms per round (start to flip, between windows)",
-                             (long long) a_rounds, (long long) a_swapped, a_rounds > 0 ? a_ms / (double) a_rounds : 0.0);
-            if (ajob) {
-                if (a_arena)
-                    std::fprintf(stderr, " (arena, copy-in only, batch %zu, wait %d, pick %s %.2f ms/round)\n", a_batch,
-                                 (int) a_wait, a_inline ? "inline" : "on the job", a_rounds > 0 ? a_pick_ms / (double) a_rounds : 0.0);
-                else
-                    std::fprintf(stderr, "\n");
-            }
+            async_refill.report();
             if (src.exchange_rotation())
                 std::fprintf(stderr, "hero serve: exchange rotation: %llu blocks, %llu host memcpy bytes avoided (cumulative payload)\n",
                              (unsigned long long)src.rotated_exchanges(),
@@ -14550,8 +13447,8 @@ int main(int argc, char** argv) {
                 const int32_t first = (int32_t) (xcache.slots() - k);
 
                 kvg_started = true;
-                kvg_start(first);
-                if (!kvg_ensure(n_prompt + o.max_new + 64, [] { cudaDeviceSynchronize(); })) return 1;
+                kvg.start(first);
+                if (!kvg.ensure(n_prompt + o.max_new + 64, [] { cudaDeviceSynchronize(); })) return 1;
                 for (size_t i = 0; i < host_res.size(); ++i)
                     if (host_res[i] >= first) {
                         lent.emplace_back((int32_t) i, host_res[i]);
@@ -14597,8 +13494,8 @@ int main(int argc, char** argv) {
 #endif
         if (!kvg_started) {
             kvg_started = true;
-            kvg_start(xcache.slots());
-            if (!kvg_ensure(n_prompt + o.max_new + 64, [] { cudaDeviceSynchronize(); })) return 1;
+            kvg.start(xcache.slots());
+            if (!kvg.ensure(n_prompt + o.max_new + 64, [] { cudaDeviceSynchronize(); })) return 1;
         }
         const Clock::time_point tp0 = Clock::now();
         if (!prefill.run(o.tokens.data(), n_batched, 0, err)) {
@@ -14655,8 +13552,8 @@ int main(int argc, char** argv) {
 
     if (!kvg_started) {
         kvg_started = true;
-        kvg_start(xcache.slots());
-        if (!kvg_ensure(n_prompt + o.max_new + 64, [] { cudaDeviceSynchronize(); })) return 1;
+        kvg.start(xcache.slots());
+        if (!kvg.ensure(n_prompt + o.max_new + 64, [] { cudaDeviceSynchronize(); })) return 1;
     }
     const auto stop_tokens = o.stop_eos ? std::span<const int64_t>(o.eos_ids) : std::span<const int64_t>{};
     const auto decode_token = [&](const fulcrum::Step& step, int32_t& next) {
@@ -15040,31 +13937,9 @@ int main(int argc, char** argv) {
                 return true;
             }
             if (trace_adapt) std::fprintf(stderr, "hero: ADAPT round=%lld considering\n", (long long) adapt_rounds);
-            struct Swap { float gain; int32_t layer, in, out; };
-            std::vector<Swap> swaps;
-            std::vector<std::pair<float, int32_t>> cand, vict;
-            for (int64_t l = 0; l < g.n_layers; ++l) {
-                cand.clear();
-                vict.clear();
-                const float* u = drive.d.usage.data() + l * g.n_expert;
-                const int32_t* r = host_res.data() + l * g.n_expert;
-                for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                    if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e)) cand.emplace_back(u[e], e); }
-                    else vict.emplace_back(u[e], e);
-                }
-                if (cand.empty() || vict.empty()) continue;
-                std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
-                const size_t nc = std::min(cand.size(), vict.size());
-                std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
-                                  [](auto& a, auto& b) { return a.first < b.first; });
-                for (size_t i = 0; i < nc; ++i) {
-                    if (cand[i].first < vict[i].first + 1.5f) break;
-                    swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
-                }
-            }
-            std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
-            if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
-
+            using Swap = hero::program::ExpertSwap;
+            auto swaps = hero::program::rank_swaps(drive.d.usage, host_res, g.n_expert, o.adapt_swaps,
+                                                   o.adapt_min_gain, helper_holds);
             if (!resident_stage_swaps(src, host_res, g.n_expert, swaps,
                                       [&](int64_t) -> SwapHome { return {&xcache, adapt_stream, -1}; })) {
                 std::fprintf(stderr, "hero generate: an adaptive refill failed (copying evicted experts back)\n");
@@ -15746,9 +14621,9 @@ int main(int argc, char** argv) {
                                               ? (double) xcache.resident() / (double) xcache.slots()
                                               : 0.0));
         }
-        if (kvg.on)
+        if (kvg.enabled())
             std::printf("%-24s %lld cells in VRAM, %lld grows, %lld trims, %lld experts given up, %lld refilled\n",
-                        "  elastic K/V", (long long) kvg.cells, (long long) kvg.grows, (long long) kvg.trims,
+                        "  elastic K/V", (long long) kvg.cells(), (long long) kvg.grows, (long long) kvg.trims,
                         (long long) kvg.evicted, (long long) kvg.refilled);
         if (tgraph.captured && tgraph.calls > 0) {
             const double per = (double) tgraph.calls;

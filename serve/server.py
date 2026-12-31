@@ -6,17 +6,13 @@ import collections
 import base64
 import hashlib
 import hmac
-import codecs
-import ctypes
 import json
 import math
 import os
 import queue
 import re
 import select
-import signal
 import socket
-import struct
 import shutil
 import subprocess
 import sys
@@ -70,18 +66,38 @@ from hero_control import tls
 tls.install()
 from hero_control import hipblaslt_tuning
 from hero_control import vision_reader
-from hero_control import draft_layer
 from hero_control import drafting
-from hero_control import user_args
-from hero_control import gpu_roles
 from serve import ready as ready_file
 from serve import owner_guard
 from serve import launch_identity
 from serve import logit_bias as bias_api
 from serve import lifeline
-from serve.structured import StructuredOutputError, prepare_format, validated_json, extract_json
+from serve.structured import StructuredOutputError, prepare_format, validated_json
 from serve import responses as responses_api
 from serve.responses import ResponsesError, error_body as responses_error_body
+from serve.admission import Admission, QueueCancelled, QueueWaitExpired, inference_turn, try_acquire
+from serve.protocol import (
+    ByteTokenizer, Detokenizer, top_logprobs, allowed_ids, stop_strings, StopMatcher, LPLines,
+    openai_chunks, openai_collect, structured_chunks, anthropic_events, anthropic_collect,
+)
+from serve.engine_config import (
+    gpu_list, card_roles_lines, effort_end_args, layer_split_value, layer_split_of, engine_args,
+    engine_nice, child_env, igpu_split_warning, card_note, vision_env, warn_tight_ram,
+    warn_budget_over_ram, linux_desktop, desktop_vram_note, clean_shared_defaults, split_joined_args,
+    parse_config_text, lift_reasoning_effort_arg, apply_saved_tuning, sampling_defaults_from_config,
+)
+from serve.engine_stats import (
+    RATE_MIN_SPAN_S, ConvCacheLog, conversation_slots, conversation_cache_view, btrace, EOS_IDS,
+    FATAL_PREFIXES, read_engine_stage_log, visible_device_order, configure_batch_telemetry_env,
+    parse_batch_window_sample, parse_stage_in_flight_sample, prompt_tokens_seen, carry_leg, add_carry,
+    answer_speed, request_timings, request_stats,
+)
+from serve.engine_diagnostics import (
+    start_failure_hint, start_log_text, start_log_tail, engine_exit_words, start_exit_note,
+    start_log_marks, START_RETRIES, transient_start_failure, watch_requests, narrate_start,
+)
+
+OPENS_BROWSER = False
 
 IM_END = "<|im_end|>"
 IMAGE_PAD = "<|image_pad|>"
@@ -223,7 +239,6 @@ KEEPALIVE_S = 10.0
 V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_tokens": "/v1/messages/count_tokens"}
 CTX_SLACK = 8
 RATE_WINDOW_S = 2.0
-RATE_MIN_SPAN_S = 0.25
 ENGINE_SILENCE_S = 300.0
 SESSION_WAIT_MAX_S = 3600
 PP_CHUNK_MAX = 32768
@@ -308,14 +323,6 @@ class ModelBusy(RuntimeError):
     pass
 
 
-class QueueWaitExpired(RuntimeError):
-    pass
-
-
-class QueueCancelled(RuntimeError):
-    pass
-
-
 class EngineSilent(EngineDied):
     pass
 
@@ -364,431 +371,6 @@ def unload_wait(value, default: float) -> float:
         return min(3600.0, max(0.0, float(v)))
     except ValueError:
         return default
-
-
-ENGINE_REQUEST = re.compile(
-    r"prompt (?P<prompt>\d+) tokens = (?P<reused>\d+) reused \+ \d+(?: of \d+)? read in (?P<read>[\d.]+) ms "
-    r"\((?P<pp>[\d.]+) tok/s\), "
-    r"(?P<gen>\d+) generated in (?P<gen_ms>[\d.]+) ms \((?P<tg>[\d.]+) tok/s\)")
-
-
-_echoing: set[str] = set()
-
-DRAFT_HEAD_FAIL = "the draft head does not fit"
-DRAFT_HEAD_HINT = ("a smaller draft vocabulary needs less VRAM: --draft-vocab cyrillic (English, code and the Cyrillic "
-                   "script) or --draft-vocab en (English and code, ~215 MiB less than the default). Start once with "
-                   "it - START-HERE.bat --draft-vocab en (Windows) or ./setup.sh --draft-vocab en - and the model "
-                   "keeps it; or a smaller --context in setup.")
-
-
-def start_failure_hint(log: str | None, offset: int) -> str:
-    if not log:
-        return ""
-    try:
-        with open(log, "rb") as f:
-            f.seek(offset)
-            text = f.read().decode("utf-8", "replace")
-    except (OSError, ValueError):
-        return ""
-    if DRAFT_HEAD_FAIL not in text:
-        return ""
-    said = [x.strip()[len("hero mtp: "):] for x in text.splitlines()
-            if x.strip().startswith("hero mtp: ") and ("draft head over" in x or "hint:" in x)]
-    return ". mtp: " + DRAFT_HEAD_FAIL + ". " + (" ".join(said) if said else "Hint: " + DRAFT_HEAD_HINT)
-
-
-def start_log_text(log: str | None, offset: int, limit: int = 1 << 20) -> str:
-    if not log:
-        return ""
-    try:
-        with open(log, "rb") as f:
-            f.seek(max(0, offset))
-            return f.read(limit).decode("utf-8", "replace")
-    except (OSError, ValueError):
-        return ""
-
-
-def start_log_tail(log: str | None, offset: int, n: int = 20) -> str:
-    if not log:
-        return ""
-    try:
-        with open(log, "rb") as f:
-            f.seek(0, 2)
-            start = max(offset, f.tell() - 64 * 1024)
-            f.seek(start)
-            text = f.read().decode("utf-8", "replace")
-    except (OSError, ValueError):
-        return ""
-    lines = text.splitlines()[1 if start > offset else 0:]
-    lines = [x.rstrip() for x in lines if x.strip()][-n:]
-    if not lines:
-        return ""
-    return "\nthe engine log's last lines:\n" + "\n".join("  " + x for x in lines)
-
-
-_WIN_CRASH = {0xC000001D: "illegal instruction (the CPU lacks an instruction the program uses)",
-              0xC0000005: "access violation", 0xC0000409: "stack buffer overrun / fast-fail",
-              0xC0000135: "a DLL the program needs was not found", 0xC0000139: "entry point not found in a DLL",
-              0xC0000142: "a DLL failed to initialize", 0xC000007B: "bad image (32-bit / 64-bit mix-up)",
-              0xC00000FD: "stack overflow", 0xC0000094: "integer division by zero", 0xC0000096: "privileged instruction"}
-
-
-def engine_exit_words(rc: int | None) -> str:
-    if rc is None:
-        return ""
-    if rc < 0 and os.name != "nt":
-        try:
-            sig = signal.Signals(-rc)
-            return f"killed by signal {-rc} ({sig.name}, {signal.strsignal(sig) or sig.name})"
-        except (ValueError, AttributeError):
-            return f"killed by signal {-rc}"
-    code = rc & 0xFFFFFFFF
-    if code in _WIN_CRASH:
-        return f"exit code 0x{code:08X}: {_WIN_CRASH[code]}"
-    if 0xC0000000 <= code < 0xD0000000:
-        return f"exit code 0x{code:08X} (a system error status)"
-    return f"exit code {rc}"
-
-
-def engine_crashed(rc: int | None) -> bool:
-    if rc is None:
-        return False
-    if rc < 0 and os.name != "nt":
-        return -rc in {int(getattr(signal, n)) for n in ("SIGILL", "SIGSEGV", "SIGBUS", "SIGFPE", "SIGKILL")
-                       if hasattr(signal, n)}
-    return 0xC0000000 <= (rc & 0xFFFFFFFF) < 0xD0000000
-
-
-def cpu_isa_words() -> tuple:
-    try:
-        text = Path("/proc/cpuinfo").read_text(errors="replace")
-    except OSError:
-        return "", []
-    model = next((x.split(":", 1)[1].strip() for x in text.splitlines() if x.lower().startswith("model name")), "")
-    flags = next((x.split(":", 1)[1].split() for x in text.splitlines() if x.lower().startswith("flags")), [])
-    have = ", ".join(f"{f} {'yes' if f in flags else 'NO'}" for f in ("avx", "avx2", "fma", "f16c", "avx512f"))
-    missing = [f for f in ("avx", "avx2", "fma", "f16c") if f not in flags]
-    return f"{model or 'this CPU'} ({have})", missing
-
-
-def start_exit_note(rc: int | None, exe=None) -> str:
-    words = engine_exit_words(rc)
-    if not words:
-        return ""
-    note = f"\nthe engine process ended: {words}"
-    try:
-        from serve.loader_diag import missing_note
-        note += missing_note(rc, exe)
-    except Exception:
-        pass
-    if rc is not None and ((rc < 0 and os.name != "nt" and -rc == int(getattr(signal, "SIGILL", 4))) or
-                           (rc & 0xFFFFFFFF) == 0xC000001D):
-        isa, missing = cpu_isa_words()
-        note += "\n  An illegal instruction: the engine ran an instruction this CPU cannot execute"
-        if isa and missing:
-            note += f" ({', '.join(m.upper() for m in missing)} missing; {isa})"
-        elif isa:
-            note += f"; the CPU reports AVX, AVX2, FMA and F16C ({isa}), so this is a bug in the engine"
-        note += ".  Please include the CPU model in your report."
-    return note
-
-
-def start_log_marks(log: str | None, offset: int) -> list:
-    if not log:
-        return []
-    try:
-        with open(log, "rb") as f:
-            f.seek(offset)
-            text = f.read(64 * 1024).decode("utf-8", "replace")
-    except (OSError, ValueError):
-        return []
-    return [m for m in TRANSIENT_START_MARKS if m in text]
-
-
-TRANSIENT_START_MARKS = ("hsa_exception", "HSA_STATUS_ERROR", "hsaKmt")
-START_RETRIES = max(0, int(os.environ.get("HERO_START_RETRIES", "3") or 0))
-
-
-def transient_start_failure(log: str | None, offset: int, elapsed_s: float, rc: int | None = None) -> bool:
-    if not log or elapsed_s > 30.0:
-        return False
-    try:
-        with open(log, "rb") as f:
-            f.seek(offset)
-            text = f.read(64 * 1024).decode("utf-8", "replace")
-    except (OSError, ValueError):
-        return False
-    lines = [x.strip() for x in text.splitlines() if x.strip()]
-    engine_lines = [x for x in lines if not x.startswith("[hero]")]
-    if any(m in text for m in TRANSIENT_START_MARKS):
-        return all(x.startswith("terminate called") or x.startswith("what()") or
-                   any(m in x for m in TRANSIENT_START_MARKS) for x in engine_lines)
-    return not engine_lines and rc != 1 and not engine_crashed(rc)
-
-
-def echo_requests(log_path: str, offset: int) -> None:
-    with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-        f.seek(offset)
-        while True:
-            line = f.readline()
-            if not line:
-                time.sleep(0.2)
-                continue
-            m = ENGINE_REQUEST.search(line)
-            if m:
-                read_ms, gen_ms = float(m["read"]), float(m["gen_ms"])
-                print("[hero] request prompt %s cached %s output %s prompt_read %.0f ms total %.0f ms prefill %s "
-                      "tok/s decode %s tok/s" % (m["prompt"], m["reused"], m["gen"], read_ms, read_ms + gen_ms, m["pp"],
-                                                 m["tg"]), flush=True)
-
-
-def experts_loading_words(args: list, size: str) -> str:
-    if "--resident-budget-gib" in args:
-        try:
-            n = f"up to {float(args[args.index('--resident-budget-gib') + 1]):g} GiB"
-        except (IndexError, ValueError):
-            n = "a RAM budget"
-        return (f"loading the most-used experts into RAM ({n}; the rest are read from the model files as needed) "
-                "and locking part of them for the GPU.")
-    if "--resident-experts" in args:
-        return (f"loading the experts the GPU does not hold into RAM (of {size}) and locking part of them for the "
-                "GPU.")
-    if "--mmap-experts" in args:
-        return (f"mapping the experts from the model files ({size}, --mmap-experts): they are not loaded into RAM - "
-                "the OS file cache reads them as the GPU's expert cache fills and as requests need them.")
-    return f"loading the experts into RAM ({size}) and locking part of them for the GPU."
-
-
-OPENS_BROWSER = False
-
-
-def narrate_start(log_path: str, offset: int, args: list, done: threading.Event, heartbeat=20.0) -> None:
-    gb = 0.0
-    if "--native" in args:
-        try:
-            gb = os.path.getsize(args[args.index("--native") + 1]) / 1e9
-        except (OSError, IndexError):
-            pass
-    size = f"about {gb:.0f} GB" if gb >= 1 else "tens of GB"
-    loading = experts_loading_words(args, size)
-    t0 = last = time.time()
-    said = set()
-
-    def say(key, text):
-        nonlocal last
-        if key not in said:
-            said.add(key)
-            last = time.time()
-            print(text, flush=True)
-
-    say("weights", "[hero] starting the engine: reading the model's weights ...")
-    pos = offset
-    while not done.wait(0.5):
-        try:
-            with open(log_path, "rb") as f:
-                f.seek(pos)
-                chunk = f.read()
-        except OSError:
-            chunk = b""
-        if chunk.count(b"\n"):
-            cut = chunk.rfind(b"\n") + 1
-            pos += cut
-            for line in chunk[:cut].decode("utf-8", "replace").splitlines():
-                if "PLE on" in line or "expert arena:" in line or "experts via mmap" in line:
-                    say("arena", f"[hero] {loading}\n"
-                                 "         YOUR PC CAN BE SLOW OR STOP RESPONDING FOR 1-3 MINUTES NOW - this is normal.\n"
-                                 "         Please wait and don't close this window"
-                                 + ("; the browser opens when it is ready." if OPENS_BROWSER else "; the server says when it is ready."))
-                elif " loaded " in line and "GiB at" in line:
-                    say("loaded", "[hero] experts loaded: " + line.split(" loaded ", 1)[1].strip() +
-                        f" ({time.time() - t0:.0f} s so far)")
-                elif "expert cache " in line and " slots, " in line and "auto" not in line:
-                    n = line.split("expert cache ", 1)[1].split(";")[0].replace(" slots,", " experts,").strip()
-                    say("cache", f"[hero] filling the GPU's expert cache ({n}) ...")
-                elif "session is up" in line:
-                    say("up", "[hero] almost ready ...")
-        if time.time() - last > heartbeat:
-            last = time.time()
-            print(f"[hero] still starting ({time.time() - t0:.0f} s) - please wait ...", flush=True)
-
-
-class ConvCacheLog:
-    EVENT = re.compile(r"conversation cache: (parked|skipped|restored) (\d+) tokens.*?parked=(\d+) bytes=(\d+)"
-                       r"(?: evictions=(\d+))?")
-    DROPPED = re.compile(r"conversation cache: dropped \d+ superseded .*?parked=(\d+)")
-    READ_MAX = 1 << 20
-
-    def __init__(self):
-        self.key, self.pos = None, 0
-        self.reset()
-
-    def reset(self):
-        self.state = {"parked": 0, "bytes": 0, "evictions": 0, "parks": 0, "restores": 0, "last_event": None,
-                      "last_tokens": None, "last_at": None}
-
-    def poll(self, path, start) -> dict:
-        if not path or start is None:
-            return dict(self.state)
-        if self.key != (path, start):
-            self.key, self.pos = (path, start), start
-            self.reset()
-        try:
-            size = os.path.getsize(path)
-            if size < self.pos:
-                self.pos = 0
-            if size - self.pos > self.READ_MAX:
-                self.pos = size - self.READ_MAX
-            with open(path, "rb") as f:
-                f.seek(self.pos)
-                data = f.read(size - self.pos)
-        except OSError:
-            return dict(self.state)
-        end = data.rfind(b"\n") + 1
-        self.pos += end
-        now = time.time()
-        for line in data[:end].decode("utf-8", "replace").splitlines():
-            if "conversation cache:" not in line:
-                continue
-            m = self.EVENT.search(line)
-            if m:
-                st = self.state
-                st["parked"], st["bytes"] = int(m.group(3)), int(m.group(4))
-                if m.group(5) is not None:
-                    st["evictions"] = int(m.group(5))
-                if m.group(1) != "skipped":
-                    st["parks" if m.group(1) == "parked" else "restores"] += 1
-                    st["last_event"], st["last_tokens"], st["last_at"] = m.group(1), int(m.group(2)), now
-                continue
-            m = self.DROPPED.search(line)
-            if m:
-                self.state["parked"] = int(m.group(1))
-        return dict(self.state)
-
-
-def conversation_slots(engine) -> int | None:
-    args = engine.spawn[1] if hasattr(engine, "spawn") else []
-    if "--conversation-cache-slots" in args[:-1]:
-        try:
-            return int(args[args.index("--conversation-cache-slots") + 1])
-        except ValueError:
-            pass
-    slots = (getattr(engine, "info", None) or {}).get("conversation_cache_slots")
-    return slots if isinstance(slots, int) else None
-
-
-def conversation_cache_view(info: dict, hist: list, totals: dict, parked: dict) -> dict:
-    mib = info.get("conversation_cache_mib")
-    last = hist[-1] if hist else None
-    return {"enabled": isinstance(mib, int) and mib > 0, "budget_mib": mib if isinstance(mib, int) else None,
-            "slots": info.get("conversation_cache_slots"), **parked,
-            "requests": len(hist), "requests_reused": sum(1 for r in hist if (r.get("reused") or 0) > 0),
-            "reused_tokens": totals.get("reused", 0), "prompt_tokens": totals.get("prompt_tokens", 0),
-            "last_reused": last.get("reused") if last else None,
-            "last_prompt": last.get("prompt_tokens") if last else None}
-
-
-_BTRACE = bool(os.environ.get("HERO_BATCH_TRACE"))
-
-
-def btrace(*a):
-    if _BTRACE:
-        print("[batch-trace]", threading.get_ident() % 10000, *a, file=sys.stderr, flush=True)
-
-
-EOS_IDS = {248044, 248046}
-
-
-FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed out at layer ",
-                  "ERR verify: an earlier window never finished", "ERR verify batch: an earlier window never finished")
-
-
-def parse_engine_stage_line(line: str) -> list[dict] | None:
-    prefix = "hero serve: layer split: layers "
-    suffix = ", one hand-off per window"
-    if not line.startswith(prefix) or not line.rstrip("\r\n").endswith(suffix):
-        return None
-    body = line.rstrip("\r\n")[len(prefix):-len(suffix)]
-    parts = body.split(", ")
-    if not 2 <= len(parts) <= 16:
-        return None
-    stages, next_layer = [], 0
-    for i, part in enumerate(parts):
-        match = re.fullmatch(r"([0-9]{1,5})-([0-9]{1,5}) \(CUDA([0-9]{1,2})\)", part)
-        if match is None:
-            return None
-        first, last, ordinal = map(int, match.groups())
-        if first != next_layer or last < first or last > 65535 or ordinal > 15:
-            return None
-        stages.append({"stage": i, "layer_start": first, "layer_end": last,
-                       "engine_ordinal": ordinal})
-        next_layer = last + 1
-    return stages
-
-
-def read_engine_stage_log(path: str | None, start: int, limit: int = 2 << 20) -> list[dict]:
-    if not path or start < 0:
-        return []
-    try:
-        with open(path, "rb") as source:
-            source.seek(start)
-            data = source.read(limit + 1)
-    except OSError:
-        return []
-    if len(data) > limit:
-        return []
-    for line in reversed(data.decode("utf-8", errors="replace").splitlines()):
-        stages = parse_engine_stage_line(line)
-        if stages is not None:
-            return stages
-    return []
-
-
-def visible_device_order(env: dict | None, backend: str | None) -> list[int]:
-    if backend not in (None, "cuda", "hip"):
-        return []
-    if backend != "hip" and (env or {}).get("CUDA_DEVICE_ORDER") != "PCI_BUS_ID":
-        return []
-    name = "HIP_VISIBLE_DEVICES" if backend == "hip" else "CUDA_VISIBLE_DEVICES"
-    value = (env or {}).get(name)
-    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,5}(?:,[0-9]{1,5}){0,15}", value):
-        return []
-    devices = [int(part) for part in value.split(",")]
-    return devices if all(0 <= device <= 65535 for device in devices) and len(set(devices)) == len(devices) else []
-
-
-def configure_batch_telemetry_env(env: dict, cfg: dict, override: bool | None) -> None:
-    choice = override if override is not None else cfg.get("batch_telemetry")
-    if choice is True:
-        env["HERO_BATCH_TELEMETRY"] = "1"
-    elif choice is False:
-        env.pop("HERO_BATCH_TELEMETRY", None)
-
-
-def parse_batch_window_sample(line: str) -> dict | None:
-    if len(line) > 80:
-        return None
-    match = re.fullmatch(r"BSTAT ([1-9][0-9]{0,8}) ([1-9][0-9]{0,9}) "
-                         r"([1-9][0-9]{0,9}) ([1-9][0-9]{0,9})\r?\n?", line)
-    if match is None:
-        return None
-    windows, rows, active, elapsed_ms = map(int, match.groups())
-    if rows > windows * 8 or active > rows or elapsed_ms > 86_400_000:
-        return None
-    return {"windows": windows, "processed_rows": rows, "active_rows": active,
-            "elapsed_ms": elapsed_ms}
-
-
-def parse_stage_in_flight_sample(line: str) -> dict | None:
-    if len(line) > 256 or re.fullmatch(
-            r"PSTAT (?:[2-9]|1[0-6]) [1-9][0-9]{0,10}(?: (?:0|[1-9][0-9]{0,10})){2,16}\r?\n?", line) is None:
-        return None
-    parts = line.strip().split(" ")
-    stages, elapsed_us = int(parts[1]), int(parts[2])
-    in_flight_us = [int(value) for value in parts[3:]]
-    if len(in_flight_us) != stages or elapsed_us > 86_400_000_000 or \
-            any(value > elapsed_us for value in in_flight_us):
-        return None
-    return {"elapsed_us": elapsed_us, "in_flight_us": in_flight_us}
 
 
 class HEROEngine:
@@ -848,12 +430,9 @@ class HEROEngine:
         log_start = os.path.getsize(log) if log else 0
         self.log_start = log_start
         if log:
-            threading.Thread(target=narrate_start, args=(log, os.path.getsize(log), args, loading),
-                             daemon=True).start()
-            if os.environ.get("HERO_REQUEST_LINES") and os.path.abspath(log) not in _echoing:
-                _echoing.add(os.path.abspath(log))
-                threading.Thread(target=echo_requests, args=(log, os.path.getsize(log)), daemon=True).start()
-        if log:
+            threading.Thread(target=narrate_start, args=(log, log_start, args, loading),
+                             kwargs={"opens_browser": OPENS_BROWSER}, daemon=True).start()
+            watch_requests(log, log_start)
             try:
                 self.log.write(f"[hero] {time.strftime('%Y-%m-%d %H:%M:%S')} engine started: {exe} --serve "
                                f"{' '.join(args)}\n")
@@ -2560,79 +2139,6 @@ class Vision:
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
-def gpu_list(cfg: dict) -> list[int]:
-    roles, _ = gpu_roles.saved_roles(cfg)
-    if roles is not None:
-        legacy = _gpu_numbers(cfg.get("gpu"))
-        return legacy if legacy else gpu_roles.engine_order(roles)
-    return _gpu_numbers(cfg.get("gpu"))
-
-
-def _gpu_numbers(g) -> list[int]:
-    if g is None or g == "":
-        return []
-    items = g if isinstance(g, (list, tuple)) else str(g).split(",")
-    return [int(str(x).strip()) for x in items if str(x).strip() != ""]
-
-
-def gpu_roles_active(cfg: dict) -> bool:
-    return gpu_roles.saved_roles(cfg)[0] is not None
-
-
-def gpu_all_off(cfg: dict) -> bool:
-    roles, _ = gpu_roles.saved_roles(cfg)
-    return roles is not None and not any(r != "off" for r in roles.values())
-
-
-def card_roles_lines(cfg: dict) -> list[str]:
-    roles, problem = gpu_roles.saved_roles(cfg)
-    out = [f"[hero] {problem}"] if problem else []
-    if roles is None:
-        return out
-    if gpu_all_off(cfg):
-        if cfg.get("backend") in ("cpu", "metal") or sys.platform == "darwin":
-            out.append("[hero] every graphics card is Off: " + gpu_roles.CPU_ONLY_LINE)
-            return out
-        raise SystemExit("[hero] every graphics card is set to Off, and this engine cannot start without one. Turn a card on "
-                         "(Main or Helper) in the app or with hero launch --gpu-roles.")
-    word = {"main": "Main", "helper": "Helper", "off": "Off"}
-    out.append("[hero] card roles: " + ", ".join(f"{word[r]} GPU {i}" for r in ("main", "helper", "off")
-                                                    for i in sorted(roles) if roles[i] == r) + " (numbers as nvidia-smi gives them)")
-    return out
-
-
-def engine_binary(exe: str, cfg: dict | None = None) -> str:
-    p = Path(exe)
-    if p.name == "hero-sycl.sh":
-        rel = ((cfg or {}).get("env") or {}).get("HERO_SYCL_BIN") or os.environ.get("HERO_SYCL_BIN") \
-            or "build-sycl-aot/hero"
-        b = p.resolve().parents[2] / rel
-        if b.is_file():
-            return str(b)
-    return exe
-
-
-def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
-    pos = cfg.get("effort_position", "start")
-    if pos not in ("start", "end"):
-        raise ValueError(f'"effort_position" must be "start" (the default) or "end", not {pos!r}')
-    if pos == "start":
-        return None
-    try:
-        with open(engine_binary(exe, cfg), "rb") as f:
-            known = b"--tail-role-token" in f.read()
-    except OSError:
-        known = False
-    role = tok.encode("system", parse_special=True)
-    if not known or len(role) != 1:
-        print("[hero] effort_position \"end\" needs engine 0.1.39 or newer (--tail-role-token): the reasoning "
-              "effort stays at the top of the prompt", flush=True)
-        return None
-    print("[hero] effort_position end: a request's non-default reasoning effort goes right before the answer, so "
-          "changing it keeps the cached conversation", flush=True)
-    return ["--tail-role-token", str(role[0])]
-
-
 def engine_silence_s(cfg: dict) -> float:
     v = cfg.get("engine_silence_s")
     if v is None:
@@ -2640,35 +2146,6 @@ def engine_silence_s(cfg: dict) -> float:
     if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
         raise ValueError(f'"engine_silence_s" must be a number of seconds >= 0 (0 = no limit), not {v!r}')
     return float(v)
-
-
-def layer_split_value(cfg: dict) -> str:
-    v = cfg.get("layer_split")
-    if v is None or (isinstance(v, str) and v.strip().lower() in ("", "auto")):
-        return "auto"
-    n = len(gpu_list(cfg))
-    items = v if isinstance(v, (list, tuple)) else str(v).split(",") if isinstance(v, (str, int)) else None
-    vals = []
-    for x in items or []:
-        try:
-            if isinstance(x, bool) or isinstance(x, float):
-                raise ValueError
-            vals.append(int(str(x).strip()))
-        except ValueError:
-            vals = None
-            break
-    want = max(n - 1, 1)
-    example = ",".join(str(round(48 * (i + 1) / (want + 1))) for i in range(want))
-    hint = (f'"layer_split" is the first layer of each later GPU, one rising number per GPU after the first '
-            f'({want} for {n} GPUs), not a count of layers per card - e.g. "{example}" (or [{example.replace(",", ", ")}])'
-            f' for an even share of 48 layers, or "auto" (the default) to place them by each card\'s free VRAM')
-    if not vals:
-        raise ValueError(f"{hint}; got {v!r}")
-    if n > 1 and len(vals) != n - 1:
-        raise ValueError(f"{hint}; got {len(vals)} number(s) ({v!r}) for {n} GPUs")
-    if vals[0] < 2 or any(b <= a for a, b in zip(vals, vals[1:])):
-        raise ValueError(f"{hint}; got {v!r}, which does not rise from 2 or more")
-    return ",".join(str(x) for x in vals)
 
 
 def apply_ready_timeout(cfg: dict) -> None:
@@ -2681,632 +2158,12 @@ def apply_ready_timeout(cfg: dict) -> None:
     ENGINE_READY_S = float(v)
 
 
-def layer_split_of(cfg: dict) -> bool:
-    return len(gpu_list(cfg)) > 1 and "--peer-device" not in cfg["args"]
-
-
-_CARD_CLASS: list = []
-
-
-def drafting_card_class() -> str:
-    if not _CARD_CLASS:
-        archs: list[str] = []
-        try:
-            from hero_control import engine_component
-            archs = list(engine_component.cuda_archs_present()) + list(engine_component.hip_archs_present())
-        except Exception:
-            pass
-        _CARD_CLASS.append(drafting.card_class(archs))
-    return _CARD_CLASS[0]
-
-
-def engine_args(cfg: dict) -> list[str]:
-    args = list(cfg["args"])
-    if cfg.get("user_args"):
-        args = user_args.merge(args, cfg["user_args"])
-    if cfg.get("drafting") is not None or drafting.suggest(drafting_card_class()) != "mtp":
-        shaped = {**cfg, "args": args}
-        decision = drafting.apply(shaped, klass=drafting_card_class(), data_dir=drafting.data_dir_of(args))
-        args = shaped["args"]
-        drafting.remember_note(decision.note)
-        if decision.note:
-            print(f"[hero] drafting: {decision.note}", flush=True)
-        elif decision.flags:
-            print(f"[hero] drafting: DFlash2 ({' '.join(decision.flags[:2])})", flush=True)
-    if draft_layer.is_off(cfg):
-        args, removed = draft_layer.strip(args)
-        if removed:
-            print(f'[hero] "mtp": false - starting without the draft layer ({" ".join(removed)} left out)', flush=True)
-    if isinstance(cfg.get("vision"), dict) and "--vision" not in args:
-        args.append("--vision")
-        note = "added --vision"
-        if cfg["vision"].get("gpu") and "--vram-reserve-mib" not in args:
-            args += ["--vram-reserve-mib", "700"]
-            note += " and --vram-reserve-mib 700"
-        print(f'[hero] the config has a "vision" section but no --vision in its args: {note} (run setup again with '
-              "--vision to write them)", flush=True)
-    if layer_split_of(cfg) and "--layer-split" not in args:
-        args += ["--layer-split", layer_split_value(cfg)]
-    if layer_split_of(cfg) and cfg.get("split_skip_if_fits") and "--split-skip-if-fits" not in args:
-        args.append("--split-skip-if-fits")
-    if cfg.get("vram_elastic") is True and "--vram-elastic" not in args:
-        args.append("--vram-elastic")
-        seg = cfg.get("vram_segment_mib")
-        if isinstance(seg, int) and not isinstance(seg, bool) and seg > 0 and "--vram-segment-mib" not in args:
-            args += ["--vram-segment-mib", str(seg)]
-    args += parallel_args(cfg, args)
-    args += pool_cores_args(cfg, args)
-    return learned_profile_args(cfg, args)
-
-
-PARALLEL_MAX = 8
-
-
-def parallel_args(cfg: dict, args: list[str]) -> list[str]:
-    if "--batch" in args or "--slots" in args:
-        return []
-    n = cfg.get("parallel")
-    if n is None or n is False:
-        return []
-    if isinstance(n, bool) or not isinstance(n, int):
-        print(f'[hero] "parallel" must be a whole number of requests (2..{PARALLEL_MAX}), not {n!r}: ignored',
-              flush=True)
-        return []
-    if n <= 1:
-        return []
-    if n > PARALLEL_MAX and "--batch-mtp" not in args and os.environ.get("HERO_BATCH_MTP", "0") in ("", "0"):
-        print(f'[hero] "parallel": {n} - the engine runs at most {PARALLEL_MAX} requests together; it will use '
-              f"{PARALLEL_MAX}", flush=True)
-    return ["--batch", str(n)]
-
-
-_POOL_CORES_OK = re.compile(r"^[0-9]+(-[0-9]+(:[0-9]+)?)?(,[0-9]+(-[0-9]+(:[0-9]+)?)?)*$")
-
-
-def pool_cores_args(cfg: dict, args: list[str]) -> list[str]:
-    value = cfg.get("pool_cores")
-    if value is None or value is False or value == "" or value == []:
-        return []
-    if "--pool-cores" in args:
-        return []
-    if isinstance(value, list) and value and all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in value):
-        text = ",".join(str(v) for v in value)
-    elif isinstance(value, str):
-        text = value.replace(" ", "")
-    else:
-        text = ""
-    if not _POOL_CORES_OK.match(text):
-        print(f'[hero] "pool_cores" must be logical processor numbers like "0,2,4,6" or "2-14:2", not {value!r}: ignored '
-              "(the CPU workers keep their default placement)", flush=True)
-        return []
-    return ["--pool-cores", text]
-
-
-def profile_shape(path: str) -> tuple[int, int] | None:
-    try:
-        with open(path, "rb") as f:
-            head = f.read(24)
-            size = os.fstat(f.fileno()).st_size
-    except OSError:
-        return None
-    if len(head) < 24 or head[:4] != b"STRP":
-        return None
-    _, nl, ne, _, n = struct.unpack("<5I", head[4:])
-    return (nl, ne) if size >= 24 + 4 * n else None
-
-
-def learned_profile_args(cfg: dict, args: list[str]) -> list[str]:
-    save = cfg.get("expert_profile_save")
-    if not isinstance(save, str) or not save.strip() or "--expert-profile-save" in args:
-        return args
-    args = args + ["--expert-profile-save", save]
-    every = cfg.get("expert_profile_save_every")
-    if isinstance(every, (int, float)) and not isinstance(every, bool) and every >= 0:
-        args += ["--expert-profile-save-every", str(every)]
-    if "--expert-profile" in args[:-1]:
-        i = args.index("--expert-profile") + 1
-        here = cfg.get("cwd") or "."
-        learned = profile_shape(save if os.path.isabs(save) else os.path.join(here, save))
-        base = profile_shape(args[i] if os.path.isabs(args[i]) else os.path.join(here, args[i]))
-        if learned is not None and learned == base:
-            args[i] = save
-    return args
-
-
-def hip_visible(cfg: dict) -> list[int]:
-    ordinal = cfg.get("hip_ordinal")
-    if ordinal is not None and str(ordinal).strip() != "" and len(gpu_list(cfg)) <= 1:
-        try:
-            return [int(str(ordinal).strip())]
-        except ValueError:
-            pass
-    return ordered_gpus(cfg)
-
-
-def gpu_speed_scores(indices: list[int]) -> dict[int, float] | None:
-    code = (
-        "import ctypes,sys,os\n"
-        "os.environ['CUDA_DEVICE_ORDER']='PCI_BUS_ID'\n"
-        "lib=ctypes.CDLL('nvcuda.dll' if os.name=='nt' else 'libcuda.so.1')\n"
-        "assert lib.cuInit(0)==0\n"
-        "n=ctypes.c_int()\n"
-        "assert lib.cuDeviceGetCount(ctypes.byref(n))==0\n"
-        "for i in range(n.value):\n"
-        "    d=ctypes.c_int()\n"
-        "    assert lib.cuDeviceGet(ctypes.byref(d),i)==0\n"
-        "    sm=ctypes.c_int(); mhz=ctypes.c_int()\n"
-        "    lib.cuDeviceGetAttribute(ctypes.byref(sm),16,d)\n"
-        "    lib.cuDeviceGetAttribute(ctypes.byref(mhz),13,d)\n"
-        "    print(i,sm.value,mhz.value)\n")
-    try:
-        env = dict(os.environ)
-        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-        env.pop("CUDA_VISIBLE_DEVICES", None)
-        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30, env=env)
-        got = {}
-        for line in r.stdout.splitlines():
-            i, sm, khz = (int(x) for x in line.split())
-            got[i] = float(sm) * float(khz)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return None
-    return got if all(i in got and got[i] > 0 for i in indices) else None
-
-
-def hip_speed_scores(indices: list[int], root: str = "/sys/class/kfd/kfd/topology/nodes") -> dict[int, float] | None:
-    try:
-        nodes = sorted((int(n) for n in os.listdir(root) if n.isdigit()))
-    except OSError:
-        return None
-    cards = []
-    for n in nodes:
-        try:
-            props = dict(line.split() for line in open(os.path.join(root, str(n), "properties")) if len(line.split()) == 2)
-            simd, clk = int(props.get("simd_count", 0)), int(props.get("max_engine_clk_fcompute", 0))
-        except (OSError, ValueError):
-            continue
-        if simd > 0:
-            cards.append(float(simd) * float(clk or 1))
-    got = dict(enumerate(cards))
-    return got if all(i in got for i in indices) else None
-
-
-def engine_nice(env: dict | None = None, archs: dict[int, str] | None = None, platform: str | None = None) -> int:
-    if not (platform or sys.platform).startswith("linux"):
-        return 0
-    asked = (env or os.environ).get("HERO_ENGINE_NICE")
-    if asked is not None and str(asked).strip() != "":
-        try:
-            return max(0, min(19, int(str(asked).strip())))
-        except ValueError:
-            return 0
-    ar = archs if archs is not None else hip_gpu_archs()
-    return 5 if ar and any(a in HIP_IGPU_ARCHS for a in ar.values()) else 0
-
-
-def hip_gpu_archs(root: str = "/sys/class/kfd/kfd/topology/nodes") -> dict[int, str] | None:
-    try:
-        nodes = sorted(int(n) for n in os.listdir(root) if n.isdigit())
-    except OSError:
-        return None
-    out: dict[int, str] = {}
-    for n in nodes:
-        try:
-            props = dict(line.split() for line in open(os.path.join(root, str(n), "properties")) if len(line.split()) == 2)
-            ver, simd = int(props.get("gfx_target_version", 0)), int(props.get("simd_count", 0))
-        except (OSError, ValueError):
-            continue
-        if simd > 0 and ver > 0:
-            out[len(out)] = f"gfx{ver // 10000}{(ver // 100) % 100:x}{ver % 100:x}"
-    return out or None
-
-
-def igpu_cards(indices: list[int], archs: dict[int, str] | None) -> set[int]:
-    return {i for i in indices if archs and archs.get(i) in HIP_IGPU_ARCHS}
-
-
-def gpu_vram_mib(indices: list[int], hip: bool = False) -> dict[int, int] | None:
-    try:
-        from serve.telemetry import gpu_reader
-    except ImportError:
-        return None
-    out = {}
-    for i in indices:
-        g = gpu_reader(i, amd=hip)
-        if not g.ok():
-            return None
-        total = g.read().get("mem_total")
-        if total is None:
-            return None
-        out[i] = int(total) >> 20
-    return out
-
-
-def ordered_gpus(cfg: dict, scores=None, vrams=None, archs=None) -> list[int]:
-    gl = gpu_list(cfg)
-    if len(gl) < 2 or cfg.get("gpu_order") == "as_given" or gpu_roles_active(cfg):
-        return gl
-    args = cfg.get("args") or []
-    if "--peer-device" in args or "--layer-split" in args or layer_split_value(cfg) != "auto":
-        return gl
-    hip = cfg.get("backend") == "hip"
-    if hip:
-        ar = archs if archs is not None else (hip_gpu_archs() if scores is None else None)
-        ig = igpu_cards(gl, ar)
-        if ig and len(ig) < len(gl):
-            sc0 = scores if scores is not None else hip_speed_scores(gl)
-            rest = [i for i in gl if i not in ig]
-            if sc0 and all(i in sc0 for i in rest):
-                rest = sorted(rest, key=lambda i: sc0[i]) if max(sc0[i] for i in rest) >= 1.05 * min(sc0[i] for i in rest) else rest
-            out = [i for i in gl if i in ig] + rest
-            if out != gl:
-                print(f"[hero] layer split: card order {','.join(map(str, out))} (GPU {','.join(str(i) for i in sorted(ig))} is built-in "
-                      f"graphics: it takes the first layers, never the last stage; \"gpu_order\": \"as_given\" keeps {','.join(map(str, gl))})",
-                      flush=True)
-            return out
-    sc = scores if scores is not None else (hip_speed_scores(gl) if hip else gpu_speed_scores(gl))
-    if not sc or any(i not in sc for i in gl):
-        return gl
-    if max(sc[i] for i in gl) < 1.05 * min(sc[i] for i in gl):
-        return gl
-    out = sorted(gl, key=lambda i: sc[i])
-    if out != gl:
-        vram = vrams if vrams is not None else (None if scores is not None else gpu_vram_mib(gl, hip))
-        if vram is not None and all(i in vram for i in gl) and vram[out[-1]] < vram[gl[-1]]:
-            print(f"[hero] layer split: keeping card order {','.join(map(str, gl))} - the faster card has "
-                  f"less VRAM than the one the split ends on ({vram[out[-1]]} vs {vram[gl[-1]]} MiB, #1576)",
-                  flush=True)
-            return gl
-        print(f"[hero] layer split: card order {','.join(map(str, out))} (the faster card last; "
-              f'"gpu_order": "as_given" keeps {",".join(map(str, gl))}, #1352)', flush=True)
-    return out
-
-
-HIP_IGPU_ARCHS = ("gfx1035", "gfx1036", "gfx1037", "gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx90c")
-
-
-def parse_hip_devices(text: str) -> list[dict]:
-    found: list[dict] = []
-    for line in text.splitlines():
-        s = line.strip()
-        m = re.match(r"device\s+(\d+):\s*(.*)$", s)
-        if m:
-            found.append({"index": int(m.group(1)), "name": m.group(2).strip(), "arch": "", "vram_gb": 0.0, "integrated": False, "cannot_run": None})
-            continue
-        if not found:
-            continue
-        a = re.match(r"arch\s+(gfx[0-9a-f]+)\s*,\s*([\d.]+)\s*GiB(.*)$", s)
-        if a and not found[-1]["arch"]:
-            found[-1]["arch"], found[-1]["vram_gb"] = a.group(1), float(a.group(2))
-            found[-1]["integrated"] = "integrated" in a.group(3)
-        elif s.startswith("cannot run:"):
-            found[-1]["cannot_run"] = s[len("cannot run:"):].strip()
-    for d in found:
-        d["integrated"] = d["integrated"] or d["arch"] in HIP_IGPU_ARCHS
-    return found
-
-
-def hip_no_card_message(devices: list[dict]) -> str:
-    cards = ", ".join(f"{d['name'] or 'graphics card'} ({d['arch'] or 'unknown'}{', integrated' if d['integrated'] else ''})" for d in devices)
-    built = next((m.group(1) for d in devices for m in [re.search(r"compiled for \(([^)]*)\)", d["cannot_run"] or "")] if m), "")
-    text = f"[hero] none of this computer's graphics cards has code in this HERO engine{f' (it is built for {built})' if built else ''}. Cards found: {cards}."
-    note = engine_component.no_package_note([d["arch"] for d in devices])
-    return text + (f" {note}" if note else "")
-
-
-def pick_hip_devices(devices: list[dict]) -> tuple[list[int] | None, str | None]:
-    if not devices:
-        return None, None
-    runnable = [d for d in devices if not d["cannot_run"]]
-    if not runnable:
-        return None, hip_no_card_message(devices)
-    pool = [d for d in runnable if not d["integrated"]] or runnable
-    if devices[0] in pool:
-        return None, None
-    best = max(pool, key=lambda d: (round(d["vram_gb"]), -d["index"]))
-    return [best["index"]], None
-
-
-def hip_auto_devices(cfg: dict, env: dict) -> list[int] | None:
-    if cfg.get("backend") != "hip" or gpu_list(cfg) or gpu_all_off(cfg) or str(cfg.get("hip_ordinal") if cfg.get("hip_ordinal") is not None else "").strip() \
-            or env.get("HIP_VISIBLE_DEVICES") or env.get("ROCR_VISIBLE_DEVICES"):
-        return None
-    exe = cfg.get("exe")
-    if not isinstance(exe, str) or not exe or engine_component.is_reference(exe):
-        return None
-    probe = Path(exe).with_name("hero-device.exe" if os.name == "nt" else "hero-device")
-    if not probe.is_file():
-        return None
-    try:
-        done = subprocess.run([str(probe), "--list-devices"], capture_output=True, text=True, timeout=60, cwd=str(probe.parent), env=env,
-                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if done.returncode != 0:
-        return None
-    devices = parse_hip_devices(done.stdout)
-    visible, problem = pick_hip_devices(devices)
-    if problem:
-        raise SystemExit(problem)
-    if visible:
-        d = next(x for x in devices if x["index"] == visible[0])
-        print(f"[hero] automatic GPU choice: GPU {d['index']} ({d['name']}, {d['arch']}); the engine skips cards it has no code for and "
-              f"integrated chips while a card of its own can run", flush=True)
-    return visible
-
-
-def child_env(cfg: dict, *, offline: bool = False) -> dict:
-    env = dict(os.environ)
-    if gpu_all_off(cfg):
-        env["CUDA_VISIBLE_DEVICES"] = ""
-        env["HIP_VISIBLE_DEVICES"] = ""
-    elif hip_visible(cfg) and cfg.get("backend") == "hip":
-        env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in hip_visible(cfg))
-    elif gpu_list(cfg):
-        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in ordered_gpus(cfg))
-    for k, v in (cfg.get("env") or {}).items():
-        env[str(k)] = str(v)
-    if offline:
-        try:
-            from hero_control import offline as offline_policy
-            env.update(offline_policy.OFFLINE_ENV)
-        except ImportError:
-            env["HERO_OFFLINE"] = "1"
-            env["HF_HUB_OFFLINE"] = "1"
-            env["TRANSFORMERS_OFFLINE"] = "1"
-    dirs = [d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
-    if dirs:
-        var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
-        env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
-    if cfg.get("backend") == "hip":
-        hip_env_guard(env, cfg)
-        note = sh_stream_warning(env, cfg)
-        if note:
-            print(note, flush=True)
-        auto = hip_auto_devices(cfg, env)
-        if auto:
-            env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in auto)
-    return env
-
-
-def _dir_writable(p: str) -> bool:
-    try:
-        with tempfile.TemporaryFile(dir=p):
-            return True
-    except OSError:
-        return False
-
-
-def sh_stream_warning(env: dict, cfg: dict) -> str | None:
-    if os.name != "nt" or str(env.get("HERO_SH_STREAM", "")).strip() in ("", "0"):
-        return None
-    args = [str(a) for a in cfg.get("args") or []]
-    if "--kv-resident" not in args:
-        return None
-    return ("[hero] WARNING: HERO_SH_STREAM=1 with --kv-resident (KV streaming) failed on the first request on one Windows RX 6000 PC "
-            "(\"verify: unspecified launch failure\", #3895). If the engine stops that way, take HERO_SH_STREAM out of the config's env "
-            "(AMD runs without it by default) or run without --kv-resident, and tell us the card and the driver.")
-
-
-def hip_env_guard(env: dict, cfg: dict) -> list[str]:
-    said: list[str] = []
-    for k in ("HIP_PATH", "HIP_DEVICE_LIB_PATH", "LLVM_PATH"):
-        v = env.get(k)
-        if v and not Path(v).exists():
-            del env[k]
-            said.append(f"{k}={v} does not exist: not passed to the engine")
-    bad = [k for k in ("TEMP", "TMP", "TMPDIR") if env.get(k) and not _dir_writable(env[k])]
-    if bad:
-        base = Path(cfg.get("log") or cfg.get("cwd") or ROOT).resolve()
-        for d in (base.parent / "tmp", ROOT / "tmp"):
-            try:
-                d.mkdir(parents=True, exist_ok=True)
-            except OSError:
-                continue
-            if _dir_writable(str(d)):
-                for k in bad:
-                    said.append(f"{k}={env[k]} is not writable: using {d}")
-                    env[k] = str(d)
-                break
-        else:
-            said.append(f"{', '.join(bad)} not writable (AMD's runtime needs a writable temporary folder)")
-    for line in said:
-        print(f"hero serve: AMD: {line}", file=sys.stderr, flush=True)
-    return said
-
-
-def igpu_split_warning(cfg: dict, archs: dict[int, str] | None = None) -> str | None:
-    if cfg.get("backend") != "hip":
-        return None
-    gl = gpu_list(cfg)
-    if len(gl) < 2:
-        return None
-    ar = archs if archs is not None else hip_gpu_archs()
-    ig = igpu_cards(gl, ar)
-    if not ig or len(ig) == len(gl):
-        return None
-    return ("[hero] note: GPU " + ", ".join(str(i) for i in sorted(ig)) + " is built-in graphics (its memory is the system RAM, and it "
-            "usually draws the desktop). Running part of the model on it can freeze the screen and uses RAM twice; the cards with memory of "
-            "their own are faster alone (docs/STRIX_HALO.md). Turn it Off in the card roles, or name only the other card, to leave it out")
-
-
-def card_note(cfg: dict, env: dict) -> str | None:
-    if cfg.get("backend") == "hip" or not gpu_list(cfg):
-        return None
-    mine = [x.strip() for x in str((env or {}).get("CUDA_VISIBLE_DEVICES", "")).split(",") if x.strip() != ""]
-    if not mine or mine == [str(i) for i in range(len(mine))]:
-        return None
-    names = [f"CUDA{i}" for i in range(len(mine))]
-    if len(mine) == 1:
-        return f"[hero] running on GPU {mine[0]} (as nvidia-smi numbers it); the engine's log calls it GPU 0 / CUDA0"
-    return (f"[hero] cards in stage order: GPU {', then GPU '.join(mine)} (as nvidia-smi numbers them); the engine's log calls them "
-            f"{', '.join(names)} - the first runs the first layers and the picture reader, the last runs the head and the draft layer")
-
-
-def vision_card_off_igpu(env: dict, archs: dict[int, str] | None = None) -> int | None:
-    vis = [x.strip() for x in str(env.get("HIP_VISIBLE_DEVICES") or "").split(",") if x.strip().isdigit()]
-    if len(vis) < 2:
-        return None
-    idx = [int(x) for x in vis]
-    ar = archs if archs is not None else hip_gpu_archs()
-    ig = igpu_cards(idx, ar)
-    own = [i for i in idx if i not in ig and ar and i in ar]
-    if not ig or not own:
-        return None
-    print(f"[hero] the picture reader runs on GPU {own[-1]}, not on the built-in graphics (GPU {','.join(str(i) for i in sorted(ig))}) "
-          "that draws the desktop; \"vision\": {\"cuda_device\": N} chooses another card", flush=True)
-    return own[-1]
-
-
-def vision_env(cfg: dict, env: dict, archs: dict[int, str] | None = None) -> dict:
-    dev = (cfg.get("vision") or {}).get("cuda_device")
-    if dev is None and cfg.get("backend") == "hip":
-        dev = vision_card_off_igpu(env, archs)
-    if dev is None:
-        return env
-    env = dict(env)
-    if cfg.get("backend") == "hip":
-        env["HIP_VISIBLE_DEVICES"] = str(dev)
-    else:
-        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-        env["CUDA_VISIBLE_DEVICES"] = str(dev)
-    return env
-
-
-class ByteTokenizer:
-    SPECIALS = ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
-
-    ALWAYS = ()
-
-    @property
-    def max_special_len(self):
-        return max(len(s) for s in self.SPECIALS)
-
-    @property
-    def control_tokens(self):
-        return [s for s in self.SPECIALS if s not in self.ALWAYS]
-
-    def encode(self, text, parse_special=False, plain=()):
-        return self.encode_marked(text, parse_special, plain)[0]
-
-    def encode_marked(self, text, parse_special=False, plain=()):
-        out, marks, i = [], [], 0
-        while i < len(text):
-            for k, s in enumerate(self.SPECIALS):
-                if (parse_special or s in self.ALWAYS) and text.startswith(s, i) and not any(
-                        a <= i < b for a, b in plain):
-                    out.append(256 + k)
-                    i += len(s)
-                    marks.append((i, len(out)))
-                    break
-            else:
-                out.extend(text[i].encode("utf-8"))
-                i += 1
-        return out, marks
-
-    def decode(self, ids, errors="replace"):
-        raw = bytearray()
-        for t in ids:
-            raw += self.SPECIALS[t - 256].encode() if t >= 256 else bytes([t])
-        return raw.decode("utf-8", errors=errors)
-
-
-class Detokenizer:
-
-    def __init__(self, tok):
-        self.tok, self.ids, self.sent = tok, [], 0
-        self.inc = codecs.getincrementaldecoder("utf-8")(errors="replace") if hasattr(tok, "token_bytes") else None
-
-    def pending(self) -> bool:
-        if self.inc is not None:
-            return bool(self.inc.getstate()[0])
-        return self.tok.decode(self.ids).endswith("\ufffd")
-
-    def push(self, t: int) -> str:
-        if self.inc is not None:
-            return self.inc.decode(self.tok.token_bytes(t))
-        self.ids.append(t)
-        text = self.tok.decode(self.ids)
-        if text.endswith("�"):
-            return ""
-        delta, self.sent = text[self.sent:], len(text)
-        return delta
-
-
-OPENAI_MAX_STOP = 4
-
-
-def top_logprobs(req: dict):
-    lp = req.get("logprobs")
-    if lp is True:
-        k = req.get("top_logprobs")
-        return max(0, min(20, k)) if isinstance(k, int) and not isinstance(k, bool) else 0
-    if isinstance(lp, int) and not isinstance(lp, bool) and lp >= 0:
-        return min(20, lp)
-    return None
-
-
-def allowed_ids(req: dict) -> list:
-    ids = req.get("allowed_token_ids")
-    if not isinstance(ids, (list, tuple)):
-        return []
-    return [x for x in ids if isinstance(x, int) and not isinstance(x, bool) and x >= 0]
-
-
 def batch_slots_on(engine) -> bool:
     return any(int(getattr(e, "batch", 0) or 0) for e in (getattr(engine, "engines", None) or [engine]))
 
 
 NO_LINE = object()
 
-
-def stop_strings(req: dict) -> list[str]:
-    req = req or {}
-    if req.get("stop") is not None:
-        stop = req["stop"]
-        stop = [stop] if isinstance(stop, str) else stop
-        if not isinstance(stop, list) or not all(isinstance(x, str) for x in stop):
-            raise ValueError("stop must be a string or a list of strings")
-        if len(stop) > OPENAI_MAX_STOP:
-            raise ValueError(f"stop takes at most {OPENAI_MAX_STOP} strings")
-    elif req.get("stop_sequences") is not None:
-        stop = req["stop_sequences"]
-        if not isinstance(stop, list) or not all(isinstance(x, str) for x in stop):
-            raise ValueError("stop_sequences must be a list of strings")
-    else:
-        return []
-    return [x for x in stop if x]
-
-
-class StopMatcher:
-
-    def __init__(self, stops: list[str]):
-        self.stops, self.held, self.hit = stops, "", None
-
-    def push(self, text: str) -> str:
-        if self.hit is not None:
-            return ""
-        buf = self.held + text
-        first = None
-        for s in self.stops:
-            i = buf.find(s)
-            if i >= 0 and (first is None or i < first[0]):
-                first = (i, s)
-        if first is not None:
-            self.held, self.hit = "", first[1]
-            return buf[:first[0]]
-        keep = 0
-        for s in self.stops:
-            for k in range(min(len(s) - 1, len(buf)), keep, -1):
-                if buf.endswith(s[:k]):
-                    keep = k
-                    break
-        self.held = buf[len(buf) - keep:] if keep else ""
-        return buf[:len(buf) - keep]
-
-    def flush(self) -> str:
-        held, self.held = self.held, ""
-        return held
 
 
 _WIN_DEVICES = {"con", "prn", "aux", "nul", "conin$", "conout$", *(f"com{i}" for i in "123456789\u00b9\u00b2\u00b3"),
@@ -3384,11 +2241,8 @@ class Service:
         self.terminal_event_seq = 0
         self.max_queue: int | None = None
         self.queue_timeout_s: float | None = None
-        self.admission_reserved = 0
-        self.admission_rejected = 0
         self.queue_timeouts = 0
         self.client_disconnect_cancels = 0
-        self.draining = False
         self.active_cancels: set[threading.Event] = set()
         self.api_monitor = False
         self.api_requests = collections.deque(maxlen=100)
@@ -3405,7 +2259,7 @@ class Service:
         self.started_at = time.time()
         self.instance_id = uuid.uuid4().hex
         self.status_lock = threading.Lock()
-        self.admission_changed = threading.Condition(self.status_lock)
+        self.admission = Admission(self.status_lock)
         self.mcp = None
         self.offline = False
         self.telemetry_key = ""
@@ -3456,22 +2310,6 @@ class Service:
             row["outcome"] = outcome
         self.terminal_events.append(row)
 
-    def reserve_inference(self) -> bool | None:
-        with self.status_lock:
-            if self.draining:
-                return None
-            limit = self.admission_limit()
-            if limit is not None and self.admission_reserved >= limit:
-                self.admission_rejected += 1
-                return False
-            self.admission_reserved += 1
-            return True
-
-    def release_inference(self) -> None:
-        with self.admission_changed:
-            self.admission_reserved -= 1
-            self.admission_changed.notify_all()
-
     def note_client_disconnect(self, cancel: threading.Event) -> None:
         with self.status_lock:
             if not cancel.is_set():
@@ -3480,45 +2318,6 @@ class Service:
                 cancel.set()
                 if active:
                     self.client_disconnect_cancels += 1
-
-    @contextlib.contextmanager
-    def _inference_fifo(self, deadline: float | None, cancel: threading.Event | None = None):
-        if deadline is None:
-            with self.fifo:
-                yield
-            return
-        while True:
-            if cancel is not None and cancel.is_set():
-                raise QueueCancelled("the client disconnected while waiting for the engine")
-            left = deadline - time.monotonic()
-            if left <= 0:
-                raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-            if self.fifo.acquire(timeout=min(0.1, left)):
-                break
-        try:
-            if cancel is not None and cancel.is_set():
-                raise QueueCancelled("the client disconnected while waiting for the engine")
-            if time.monotonic() >= deadline:
-                raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-            yield
-        finally:
-            self.fifo.release()
-
-    def begin_drain(self) -> int:
-        with self.admission_changed:
-            self.draining = True
-            self.admission_changed.notify_all()
-            return self.admission_reserved
-
-    def wait_for_drain(self, timeout: float) -> int:
-        deadline = time.monotonic() + max(0.0, timeout)
-        with self.admission_changed:
-            while self.admission_reserved:
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    break
-                self.admission_changed.wait(left)
-            return self.admission_reserved
 
     def cancel_owned_requests(self) -> int:
         with self.status_lock:
@@ -4510,24 +3309,9 @@ class Service:
         try:
             turn = contextlib.ExitStack()
             if not par:
-                got = False
-                while not got:
-                    if cancel.is_set():
-                        raise QueueCancelled("the client disconnected while waiting for the engine")
-                    left = deadline - time.monotonic() if deadline is not None else QUEUE_BEAT_S
-                    if left <= 0:
-                        raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                    got = self.fifo.acquire(timeout=min(QUEUE_BEAT_S, left))
-                    if got:
-                        if cancel.is_set():
-                            self.fifo.release()
-                            raise QueueCancelled("the client disconnected while waiting for the engine")
-                        if deadline is not None and time.monotonic() >= deadline:
-                            self.fifo.release()
-                            raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                        turn.callback(self.fifo.release)
-                    else:
-                        yield "ping", None
+                while not try_acquire(self.fifo, deadline, cancel, QUEUE_BEAT_S):
+                    yield "ping", None
+                turn.callback(self.fifo.release)
             with turn:
                 try:
                     with self.status_lock:
@@ -4542,7 +3326,7 @@ class Service:
                     if not par:
                         self.ensure_loaded()
                     elif not (self.loaded() and not self._vision_down()):
-                        with self._inference_fifo(deadline, cancel):
+                        with inference_turn(self.fifo, deadline, cancel):
                             self.ensure_loaded()
                     with self.status_lock:
                         if par:
@@ -4899,73 +3683,6 @@ class Service:
         yield "done", done
 
 
-def prompt_tokens_seen(prompt_tokens: int, last: dict) -> int:
-    read = last.get("prompt_read")
-    if read is None or last.get("finish") != "cancel":
-        return prompt_tokens
-    return min(prompt_tokens, int(last.get("reused") or 0) + int(read))
-
-
-def carry_leg(carry: dict, leg: dict) -> None:
-    carry["decode_ms"] = carry.get("decode_ms", 0.0) + float(leg.get("decode_ms") or 0.0)
-    carry["generated"] = carry.get("generated", 0) + int(leg.get("generated") or 0)
-    carry.setdefault("prompt_ms", float(leg.get("prompt_ms") or 0.0))
-    if leg.get("prompt_read") is not None:
-        carry.setdefault("prompt_read", int(leg["prompt_read"]))
-
-
-def add_carry(carry: dict, last: dict) -> dict:
-    out = {**last, "decode_ms": float(last.get("decode_ms") or 0.0) + carry.get("decode_ms", 0.0),
-           "generated": int(last.get("generated") or 0) + carry.get("generated", 0),
-           "prompt_ms": max(float(last.get("prompt_ms") or 0.0), carry.get("prompt_ms", 0.0))}
-    if "prompt_read" in carry:
-        out["prompt_read"] = carry["prompt_read"]
-    return out
-
-
-def answer_speed(last: dict, generated: int, wall_s: float | None = None) -> float | None:
-    produced, decode_ms = last.get("generated"), last.get("decode_ms")
-    if produced and produced >= 2 and decode_ms and decode_ms > 0:
-        return round(produced / (decode_ms / 1000), 1)
-    if generated and wall_s is not None and wall_s >= RATE_MIN_SPAN_S:
-        return round(generated / wall_s, 1)
-    return None
-
-
-def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | None:
-    if last.get("prompt_ms") is None:
-        return None
-    cache_n = int(last.get("reused") or 0)
-    if last.get("prompt_read") is not None and last.get("finish") != "cancel":
-        cache_n = max(cache_n, max(0, prompt_tokens - int(last["prompt_read"])))
-    prompt_n, prompt_ms, decode_ms = max(0, prompt_tokens - cache_n), float(last["prompt_ms"]), float(last.get("decode_ms") or 0)
-    decoded = int(last.get("generated") or generated)
-    return {"cache_n": cache_n, "prompt_n": prompt_n, "prompt_ms": round(prompt_ms, 1),
-            "prompt_per_token_ms": round(prompt_ms / prompt_n, 3) if prompt_n else None,
-            "prompt_per_second": round(prompt_n / (prompt_ms / 1000), 1) if prompt_n and prompt_ms > 0 else None,
-            "predicted_n": generated, "predicted_ms": round(decode_ms, 1),
-            "predicted_per_token_ms": round(decode_ms / decoded, 3) if decoded else None,
-            "predicted_per_second": round(decoded / (decode_ms / 1000), 1) if decoded and decode_ms > 0 else None,
-            **({"draft_n": int(last["drafts_offered"]), "draft_n_accepted": int(last["drafts_accepted"])}
-               if last.get("drafts_offered") is not None else {})}
-
-
-def request_stats(segments: list[dict]) -> dict:
-    if not segments:
-        return {}
-    result = dict(segments[-1])
-    for key in ("reused", "prompt_read", "chunk"):
-        if key in segments[0]:
-            result[key] = segments[0][key]
-        else:
-            result.pop(key, None)
-    for key in ("prompt_ms", "decode_ms", "generated", "drafts_offered", "drafts_accepted",
-                "hits", "lookups", "offloaded", "ram_blobs", "file_blobs", "file_mb", "experts_streamed"):
-        if any(segment.get(key) is not None for segment in segments):
-            result[key] = sum(segment.get(key) or 0 for segment in segments)
-    return result
-
-
 def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
     if not os.environ.get("HERO_DEBUG"):
         return
@@ -5069,424 +3786,6 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
             done = {**done, "finish": "cancel"}
             break
     yield "done", {**done, "completion_tokens": total, "prompt_tokens": len(ids)}
-
-
-PP_DONE_TAIL = 64
-
-
-class LPLines(collections.deque):
-
-    def __init__(self, owner=None):
-        super().__init__()
-        self.owner = owner
-
-
-class LogprobEntries:
-
-    def __init__(self, svc, allowed=(), owner=None):
-        self.tok, self.stop_ids = svc.tok, svc.stop_ids
-        self.allowed = [i for i in allowed]
-        self.inc = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        self.pending = []
-        self.owner = owner
-        self.lines = None
-
-    def spell(self, eng, text: str) -> list:
-        self.pending += self.take(eng)
-        at = [0]
-        for e in self.pending:
-            at.append(at[-1] + len(e["token"]))
-        joined = "".join(e["token"] for e in self.pending)
-        i = joined.find(text)
-        while i >= 0 and text:
-            if i in at:
-                a = at.index(i)
-                end = i + len(text)
-                b = next((j for j in range(a + 1, len(at)) if at[j] == end), None)
-                if b is not None:
-                    out, self.pending = self.pending[a:b], self.pending[b:]
-                    return out
-            i = joined.find(text, i + 1)
-        out, self.pending = self.pending, []
-        return out
-
-    def raw(self, t):
-        if hasattr(self.tok, "token_bytes"):
-            return self.tok.token_bytes(t)
-        return self.tok.decode([t]).encode("utf-8")
-
-    def take(self, eng) -> list:
-        own = getattr(self.owner, "_hero_lp_lines", None)
-        cur, old = (own if own is not None else getattr(eng, "lp_lines", None)), None
-        if cur is not self.lines and getattr(cur, "owner", None) is self.owner:
-            old, self.lines = self.lines, cur
-        out = []
-        for lines in (old, self.lines):
-            while lines:
-                t, line = lines.popleft()
-                if t in self.stop_ids:
-                    continue
-                f = line.split()
-                if len(f) < 2:
-                    continue
-                try:
-                    lp = float(f[1])
-                    alts = [(int(i), float(v)) for i, _, v in (x.partition(":") for x in f[2:])]
-                except ValueError:
-                    continue
-                if not math.isfinite(lp) or not all(math.isfinite(v) for _, v in alts):
-                    continue
-                b = self.raw(t)
-                e = {"token": self.inc.decode(b), "logprob": lp, "bytes": list(b),
-                     "top_logprobs": []}
-                if self.allowed:
-                    alts = [(i, v) for i, v in alts if i in self.allowed]
-                for i, v in alts:
-                    alt = self.raw(i)
-                    e["top_logprobs"].append({"token": alt.decode("utf-8", "replace"),
-                                              "logprob": v, "bytes": list(alt)})
-                if self.allowed:
-                    e = self._renormalise(e, t, lp)
-                out.append(e)
-        return out
-
-    def _renormalise(self, e, t, lp):
-        cand = e["top_logprobs"]
-        own = None
-        if t in self.allowed:
-            b = self.raw(t)
-            own = {"token": b.decode("utf-8", "replace"), "logprob": lp, "bytes": list(b)}
-            cand = [own] + cand
-        if not cand:
-            return e
-        mx = max(x["logprob"] for x in cand)
-        se = sum(math.exp(x["logprob"] - mx) for x in cand)
-        lse = mx + math.log(se)
-        for x in cand:
-            x["logprob"] -= lse
-        cand.sort(key=lambda x: -x["logprob"])
-        e["top_logprobs"] = cand
-        if own is not None:
-            e["logprob"] = own["logprob"]
-        return e
-
-def prompt_progress(svc: Service):
-    engine = svc.engine
-    if getattr(engine, "batch", 0):
-        return None
-    progress = getattr(engine, "progress", None)
-    if not progress:
-        return None
-    read, total = progress
-    if total <= 0 or total - read <= PP_DONE_TAIL:
-        return None
-    return {"total": int(total), "cache": int(getattr(engine, "reused", 0) or 0), "processed": int(read),
-            "time_ms": int(getattr(engine, "progress_ms", 0) or 0)}
-
-
-def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, force=None):
-    cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
-    model = svc.model_for(req)
-    want_progress = bool(req.get("return_progress"))
-
-    def chunk(delta, finish=None):
-        return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
-                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
-
-    yield chunk({"role": "assistant", "content": ""})
-    lp = LogprobEntries(svc, allowed_ids(req), cancel) if top_logprobs(req) is not None else None
-
-    def with_lp(c, key):
-        got = lp.spell(svc.engine, c["choices"][0]["delta"][key]) if lp is not None else None
-        if got:
-            c["choices"][0]["logprobs"] = {key: got}
-        return c
-    calls = 0
-    streamed = {}
-    finished = set()
-    for kind, x in run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True):
-        if kind == "ping":
-            pp = prompt_progress(svc) if want_progress else None
-            yield None if pp is None else {**chunk({}), "prompt_progress": pp}
-        elif kind == "mcp":
-            c = chunk({})
-            c["hero_mcp"] = x
-            yield c
-        elif kind == "event":
-            ev: Event = x
-            if ev.kind == "reasoning" and ev.text:
-                yield with_lp(chunk({"reasoning_content": ev.text}), "reasoning_content")
-            elif ev.kind == "content" and ev.text:
-                yield with_lp(chunk({"content": ev.text}), "content")
-            elif ev.kind == "tool_start":
-                streamed[ev.call.id] = calls
-                calls += 1
-                yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "id": ev.call.id, "type": "function",
-                                             "function": {"name": ev.call.name, "arguments": ""}}]})
-            elif ev.kind == "tool_args":
-                yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "function": {"arguments": ev.text}}]})
-            elif ev.kind == "tool_call" and ev.call.id in streamed:
-                finished.add(ev.call.id)
-            elif ev.kind == "tool_call":
-                yield chunk({"tool_calls": [{"index": calls, "id": ev.call.id, "type": "function",
-                                             "function": {"name": ev.call.name,
-                                                          "arguments": json.dumps(ev.call.arguments, ensure_ascii=False)}}]})
-                calls += 1
-        else:
-            whole = calls and streamed.keys() <= finished
-            finish = "tool_calls" if whole and x["finish"] == "stop" else {"cancel": "stop"}.get(x["finish"], x["finish"])
-            last = chunk({}, finish)
-            pt = x.get("prompt_tokens", len(ids))
-            last["usage"] = {"prompt_tokens": pt, "completion_tokens": x["completion_tokens"],
-                             "total_tokens": pt + x["completion_tokens"],
-                             "prompt_tokens_details": {"cached_tokens": x.get("reused") or 0}}
-            if x.get("timings"):
-                last["timings"] = x["timings"]
-            if x.get("rejected_tool_calls"):
-                last["hero_rejected_tool_calls"] = x["rejected_tool_calls"]
-            yield last
-
-
-def _is_json(text: str) -> bool:
-    try:
-        json.loads(text)
-        return True
-    except ValueError:
-        return False
-
-
-def openai_collect(chunks) -> dict:
-    content, reasoning, by_index, last, mcp = [], [], {}, None, []
-    lps = {}
-    for c in chunks:
-        if c is None:
-            continue
-        if c.get("hero_mcp"):
-            mcp.append(c["hero_mcp"])
-        for k, v in (c["choices"][0].get("logprobs") or {}).items():
-            lps.setdefault(k, []).extend(v)
-        d = c["choices"][0]["delta"]
-        content.append(d.get("content") or "")
-        reasoning.append(d.get("reasoning_content") or "")
-        for tc in d.get("tool_calls") or []:
-            cur = by_index.setdefault(tc.get("index", len(by_index)), {"id": None, "type": "function",
-                                                                        "function": {"name": "", "arguments": ""}})
-            cur["id"] = tc.get("id") or cur["id"]
-            fn = tc.get("function") or {}
-            cur["function"]["name"] += fn.get("name") or ""
-            cur["function"]["arguments"] += fn.get("arguments") or ""
-        last = c
-    calls = [by_index[i] for i in sorted(by_index)]
-    if last["choices"][0]["finish_reason"] != "tool_calls":
-        calls = [c for c in calls if _is_json(c["function"]["arguments"])]
-    msg = {"role": "assistant", "content": "".join(content) or None}
-    if "".join(reasoning).strip() and "".join(reasoning).strip() == "".join(content).strip():
-        reasoning = []
-    if "".join(reasoning):
-        msg["reasoning_content"] = "".join(reasoning)
-    if calls:
-        msg["tool_calls"] = calls
-    if mcp:
-        msg["hero_mcp"] = mcp
-    out = {"id": last["id"], "object": "chat.completion", "created": last["created"], "model": last["model"],
-           "choices": [{"index": 0, "message": msg, "finish_reason": last["choices"][0]["finish_reason"]}],
-           "usage": last["usage"]}
-    if lps:
-        out["choices"][0]["logprobs"] = {"content": lps.get("content", []), "refusal": None, **(
-            {"reasoning_content": lps["reasoning_content"]} if lps.get("reasoning_content") else {})}
-    if last.get("timings"):
-        out["timings"] = last["timings"]
-    if last.get("hero_rejected_tool_calls"):
-        out["hero_rejected_tool_calls"] = last["hero_rejected_tool_calls"]
-    return out
-
-
-def logprob_span(text: str, part: str, entries: list):
-    if "".join(e["token"] for e in entries) != text:
-        return None
-    start = text.find(part)
-    if start < 0:
-        return None
-    at, first = 0, None
-    for i, e in enumerate(entries):
-        if at == start and first is None:
-            first = i
-        if at == start + len(part) and first is not None:
-            return entries[first:i]
-        at += len(e["token"])
-    return entries[first:] if first is not None and at == start + len(part) else None
-
-
-def _same_json(a: str, b: str) -> bool:
-    try:
-        return json.loads(a) == json.loads(b)
-    except Exception:
-        return False
-
-
-def _structured_logprobs(choice: dict, content: str):
-    lps = choice.get("logprobs")
-    if not lps or not lps.get("content"):
-        return content, None
-    raw = choice["message"]["content"] or ""
-    entries = lps["content"]
-    if raw == content:
-        return content, _with_reasoning(lps, entries)
-    span = logprob_span(raw, content, entries)
-    if span is not None:
-        return content, _with_reasoning(lps, span)
-    inner = extract_json(raw)
-    if inner and _same_json(inner, content):
-        span = logprob_span(raw, inner, entries)
-        if span is not None:
-            return inner, _with_reasoning(lps, span)
-    return content, None
-
-
-def _with_reasoning(lps: dict, entries: list) -> dict:
-    out = {"content": entries}
-    if lps.get("reasoning_content"):
-        out["reasoning_content"] = lps["reasoning_content"]
-    return out
-
-
-def structured_chunks(chunks, validator):
-    buffered = []
-    heartbeat = time.monotonic()
-    try:
-        for chunk in chunks:
-            progress = chunk is not None and "prompt_progress" in chunk
-            if chunk is not None and not progress:
-                buffered.append(chunk)
-            if chunk is None or progress or time.monotonic() - heartbeat >= 1:
-                heartbeat = time.monotonic()
-                yield chunk if progress else None
-        result = openai_collect(buffered)
-        choice = result["choices"][0]
-        content = validated_json(choice["message"]["content"], validator, choice["finish_reason"])
-        content, logprobs = _structured_logprobs(choice, content)
-        yield buffered[0]
-        delta = {"content": content}
-        if choice["message"].get("reasoning_content"):
-            delta["reasoning_content"] = choice["message"]["reasoning_content"]
-        piece = {"index": 0, "delta": delta, "finish_reason": None}
-        if logprobs:
-            piece["logprobs"] = logprobs
-        yield {**buffered[0], "choices": [piece]}
-        end = buffered[-1]
-        if end["choices"][0].get("logprobs"):
-            end = {**end, "choices": [{k: v for k, v in end["choices"][0].items() if k != "logprobs"}]}
-        yield end
-    finally:
-        chunks.close()
-
-
-def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None):
-    mid = "msg_" + uuid.uuid4().hex[:24]
-    yield "message_start", {"type": "message_start", "message": {
-        "id": mid, "type": "message", "role": "assistant", "model": svc.model_for(req), "content": [],
-        "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": len(ids), "output_tokens": 0}}}
-    index, open_kind, used_tool = -1, None, False
-
-    def close():
-        return ("content_block_stop", {"type": "content_block_stop", "index": index})
-
-    streamed, finished = set(), set()
-    for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True):
-        if kind == "ping":
-            yield None
-            continue
-        if kind == "event":
-            ev: Event = x
-            if ev.kind == "tool_args":
-                yield "content_block_delta", {"type": "content_block_delta", "index": index,
-                                              "delta": {"type": "input_json_delta", "partial_json": ev.text}}
-                continue
-            if ev.kind == "tool_call" and ev.call.id in streamed:
-                finished.add(ev.call.id)
-                continue
-            want = {"reasoning": "thinking", "content": "text", "tool_call": "tool_use", "tool_start": "tool_use"}[ev.kind]
-            if ev.kind not in ("tool_call", "tool_start") and not ev.text:
-                continue
-            if ev.kind == "tool_start":
-                streamed.add(ev.call.id)
-                used_tool = True
-            if open_kind != want or want == "tool_use":
-                if open_kind is not None:
-                    yield close()
-                index += 1
-                open_kind = want
-                block = {"thinking": {"type": "thinking", "thinking": "", "signature": ""},
-                         "text": {"type": "text", "text": ""},
-                         "tool_use": {"type": "tool_use", "id": ev.call.id if ev.call else "", "name":
-                                      ev.call.name if ev.call else "", "input": {}}}[want]
-                yield "content_block_start", {"type": "content_block_start", "index": index, "content_block": block}
-            if want == "thinking":
-                yield "content_block_delta", {"type": "content_block_delta", "index": index,
-                                              "delta": {"type": "thinking_delta", "thinking": ev.text}}
-            elif want == "text":
-                yield "content_block_delta", {"type": "content_block_delta", "index": index,
-                                              "delta": {"type": "text_delta", "text": ev.text}}
-            elif ev.kind == "tool_start":
-                pass
-            else:
-                used_tool = True
-                yield "content_block_delta", {"type": "content_block_delta", "index": index, "delta": {
-                    "type": "input_json_delta", "partial_json": json.dumps(ev.call.arguments, ensure_ascii=False)}}
-        else:
-            if open_kind is not None:
-                yield close()
-            stop = "stop_sequence" if x.get("stop_sequence") is not None else \
-                "tool_use" if used_tool and streamed <= finished and x["finish"] == "stop" else \
-                {"stop": "end_turn", "length": "max_tokens", "cancel": "end_turn"}[x["finish"]]
-            reused = max(0, min(x.get("reused") or 0, len(ids) - 1))
-            read_now = len(ids) - reused
-            delta_event = {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": x.get("stop_sequence")},
-                           "usage": {"input_tokens": 1, "cache_creation_input_tokens": read_now - 1,
-                                     "cache_read_input_tokens": reused, "output_tokens": x["completion_tokens"]}}
-            if x.get("rejected_tool_calls"):
-                delta_event["hero_rejected_tool_calls"] = x["rejected_tool_calls"]
-            yield "message_delta", delta_event
-            yield "message_stop", {"type": "message_stop"}
-
-
-def anthropic_collect(events) -> dict:
-    msg, blocks = None, []
-    for item in events:
-        if item is None:
-            continue
-        name, e = item
-        if name == "message_start":
-            msg = e["message"]
-        elif name == "content_block_start":
-            blocks.append(dict(e["content_block"]))
-        elif name == "content_block_delta":
-            d, b = e["delta"], blocks[-1]
-            if d["type"] == "text_delta":
-                b["text"] += d["text"]
-            elif d["type"] == "thinking_delta":
-                b["thinking"] += d["thinking"]
-            else:
-                b["_json"] = b.get("_json", "") + d["partial_json"]
-        elif name == "content_block_stop" and blocks and "_json" in blocks[-1]:
-            b = blocks[-1]
-            try:
-                b["input"] = json.loads(b.pop("_json") or "{}")
-            except ValueError:
-                blocks.pop()
-        elif name == "message_delta":
-            msg["stop_reason"] = e["delta"]["stop_reason"]
-            msg["stop_sequence"] = e["delta"].get("stop_sequence")
-            msg["usage"].update(e["usage"])
-            if e.get("hero_rejected_tool_calls"):
-                msg["hero_rejected_tool_calls"] = e["hero_rejected_tool_calls"]
-    for i in range(len(blocks) - 1):
-        a, b = blocks[i], blocks[i + 1]
-        if a.get("type") == "thinking" and b.get("type") == "text" and a.get("thinking", "").strip() == b.get("text", "").strip():
-            del blocks[i]
-            break
-    msg["content"] = blocks
-    return msg
 
 
 CHUNKED_BODY_MAX = 256 << 20
@@ -5883,9 +4182,9 @@ def make_handler(svc: Service):
                         active = list(svc.terminal_requests.values())
                         snapshot["activity"] = {"last_seq": svc.terminal_event_seq,
                                                 "events": list(svc.terminal_events)[-32:]}
-                        draining = svc.draining
-                        admission_reserved = svc.admission_reserved
-                        admission_rejected = svc.admission_rejected
+                        draining = svc.admission.draining
+                        admission_reserved = svc.admission.reserved
+                        admission_rejected = svc.admission.rejected
                         queue_timeouts = svc.queue_timeouts
                         client_disconnect_cancels = svc.client_disconnect_cancels
                         in_flight_tokens = (sum(max(0, int(st.get("generated") or 0))
@@ -6148,7 +4447,7 @@ def make_handler(svc: Service):
             reserved = False
             try:
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
-                    reserved = svc.reserve_inference()
+                    reserved = svc.admission.reserve(svc.admission_limit())
                     if reserved is None:
                         error = {"type": "server_error", "code": "server_draining",
                                  "message": "this instance is draining; retry against the next instance"}
@@ -6274,7 +4573,7 @@ def make_handler(svc: Service):
                 raise
             finally:
                 if reserved:
-                    svc.release_inference()
+                    svc.admission.release()
                 svc.drop_embeddings()
                 if self.watch_done is not None:
                     self.watch_done.set()
@@ -6795,68 +5094,6 @@ class Server(ThreadingHTTPServer):
         super().server_close()
 
 
-def warn_tight_ram(arena_mib) -> None:
-    if not isinstance(arena_mib, int) or arena_mib <= 0:
-        return
-    try:
-        import psutil
-        total = psutil.virtual_memory().total
-    except Exception:
-        return
-    left = total / 2**30 - arena_mib / 1024
-    if left < 6:
-        print(f"[hero] WARNING: RAM is tight - the model's experts take {arena_mib / 1024:.1f} GB of this PC's "
-              f"{total / 2**30:.0f} GB, leaving {left:.1f} GB for everything else. "
-              + ("Linux may stop the engine in the middle of an answer. " if os.name != "nt" else
-                 "Windows will slow down (paging to disk). ")
-              + "Close other programs, or run START-HERE --setup and pick a smaller size (Q2_0 / IQ2_XS).", flush=True)
-
-
-def warn_budget_over_ram(args) -> str | None:
-    try:
-        budget = float(args[list(args).index("--resident-budget-gib") + 1])
-    except (ValueError, IndexError):
-        return None
-    try:
-        import psutil
-        vm = psutil.virtual_memory()
-        total, free = vm.total / 2**30, vm.available / 2**30
-    except Exception:
-        return None
-    if budget <= free and budget <= total - 6:
-        return None
-    msg = (f"WARNING: the RAM budget for experts is {budget:g} GiB (--resident-budget-gib), but this PC has "
-           f"{free:.0f} GiB free of {total:.0f} GiB: what does not fit goes to swap or is read from disk, which can make "
-           "decoding very slow. Lower it (setup sizes it for this PC) or remove the argument to let the engine choose.")
-    print("[hero] " + msg, flush=True)
-    return msg
-
-
-DESKTOP_FREE_MIB = 2048
-DESKTOP_RESERVE_MIB = 3072
-
-
-def linux_desktop(env=None) -> bool:
-    env = os.environ if env is None else env
-    return os.name != "nt" and sys.platform != "darwin" and bool(env.get("WAYLAND_DISPLAY") or env.get("DISPLAY"))
-
-
-def desktop_vram_note(backend, vram_free_mib, args: list, desktop: bool) -> str:
-    if backend != "hip" or not desktop or not isinstance(vram_free_mib, int) or vram_free_mib >= DESKTOP_FREE_MIB:
-        return ""
-    try:
-        reserve = int(args[args.index("--vram-reserve-mib") + 1]) if "--vram-reserve-mib" in args else 700
-    except (ValueError, IndexError):
-        reserve = 700
-    if reserve >= DESKTOP_RESERVE_MIB:
-        return ""
-    return (f"[hero] note: {vram_free_mib} MiB of VRAM free with the model loaded. If this AMD card also drives your "
-            "desktop and the desktop or apps crash after the start (the driver moves the expert cache to RAM and "
-            "the OOM killer ends the session), keep more VRAM free: ./setup.sh --vram-reserve-mib "
-            f"{DESKTOP_RESERVE_MIB} (remembered; the expert cache gets "
-            f"{(DESKTOP_RESERVE_MIB - reserve) / 1024:.1f} GB less, a few % of speed)")
-
-
 def lan_addresses() -> list[str]:
     import socket
     first, ips = None, set()
@@ -7033,199 +5270,6 @@ def origins_of(value, key: str, wildcard: bool) -> list[str]:
             raise SystemExit(f"[hero] {key}: {x!r} is not an origin like https://chat.example.com"
                              + ("" if wildcard else " (no wildcards here)"))
         out.append(x)
-    return out
-
-
-SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "top_p", "top_k", "seed", "max_tokens",
-               "experimental_speed_projection")
-
-
-def clean_shared_defaults(d) -> dict:
-    if d is None:
-        return {}
-    if not isinstance(d, dict):
-        raise ValueError("defaults must be an object")
-    out = {}
-    for key, value in d.items():
-        if value is None or value == "":
-            continue
-        number = isinstance(value, (int, float)) and not isinstance(value, bool)
-        if key == "reasoning_effort":
-            if value not in ("none", "low", "medium", "high"):
-                raise ValueError("reasoning_effort: none, low, medium or high")
-        elif key == "temperature":
-            if not number or not 0 <= value <= 2:
-                raise ValueError("temperature: 0..2")
-        elif key == "top_p":
-            if not number or not 0 < value <= 1:
-                raise ValueError("top_p: 0 < top_p <= 1")
-        elif key == "top_k":
-            if not number or value != int(value) or not 1 <= value <= 64:
-                raise ValueError("top_k: an integer 1..64")
-            value = int(value)
-        elif key in ("seed", "max_tokens"):
-            if not number or value != int(value) or value <= 0:
-                raise ValueError(f"{key}: a positive integer")
-            value = int(value)
-        elif key == "reasoning_budget_tokens":
-            if not number or value != int(value) or value < 0:
-                raise ValueError("reasoning_budget_tokens: a whole number of tokens (0: no budget)")
-            value = int(value)
-        elif key == "experimental_speed_projection":
-            if not isinstance(value, bool):
-                raise ValueError("experimental_speed_projection: true or false")
-        else:
-            raise ValueError(f"unknown setting {key!r}")
-        out[key] = float(value) if key in ("temperature", "top_p") else value
-    return out
-
-
-def split_joined_args(cfg: dict) -> None:
-    args = cfg.get("args")
-    if not isinstance(args, list):
-        return
-    out, changed = [], []
-    for a in args:
-        m = re.match(r"^(--[A-Za-z0-9][A-Za-z0-9-]*)(?:\s+|=)(\S.*)$", a) if isinstance(a, str) else None
-        prev = out[-1] if out else None
-        in_value_place = isinstance(prev, str) and re.match(r"^--[A-Za-z0-9][A-Za-z0-9-]*$", prev) is not None
-        if m is None or in_value_place:
-            out.append(a)
-            continue
-        out += [m.group(1), m.group(2).strip()]
-        changed.append(a)
-    if changed:
-        cfg["args"] = out
-        print("[hero] the config's args hold " + ", ".join(repr(c) for c in changed) + " as one element each: split into the "
-              'flag and its value (write them as two elements, e.g. "--ple-io", "mmap")', flush=True)
-
-
-def read_config(path) -> dict:
-    return parse_config_text(Path(path).read_text(encoding="utf-8-sig"), path)
-
-
-def parse_config_text(text: str, path) -> dict:
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError as e:
-        raise SystemExit(f"[hero] {path} is not valid JSON: {e.msg} at line {e.lineno}, column {e.colno}. Check the commas "
-                         'between the entries of "args" (each option and each value is its own quoted entry, e.g. '
-                         '"--ple-io", "mmap",) and that no entry is followed by a comma at the end of a list.') from None
-
-
-def lift_reasoning_effort_arg(cfg: dict) -> None:
-    args = cfg.get("args")
-    if not isinstance(args, list):
-        return
-    out, value, i = [], None, 0
-    while i < len(args):
-        a = args[i]
-        if a == "--reasoning-effort" and i + 1 < len(args):
-            value, i = args[i + 1], i + 2
-        elif isinstance(a, str) and a.startswith("--reasoning-effort="):
-            value, i = a.partition("=")[2], i + 1
-        else:
-            out.append(a)
-            i += 1
-    if value is None:
-        return
-    cfg["args"] = out
-    if cfg.get("reasoning_effort") is None:
-        cfg["reasoning_effort"] = value
-    print("[hero] '--reasoning-effort' in the config's args is not an engine option: taken out of them. The thinking "
-          "level is the config's 'reasoning_effort' key (outside 'args'); it is used as " +
-          f"{cfg['reasoning_effort']!r}", flush=True)
-
-
-SAMPLING_ALIASES = {"repeat_penalty": "repetition_penalty", "repeat_last_n": "penalty_last_n"}
-
-
-def apply_saved_tuning(cfg: dict, *, say=None) -> dict:
-    if os.environ.get("HERO_NO_PRESET"):
-        return cfg
-    say = say or (lambda line: print(line, flush=True))
-    try:
-        from hero_control import presets as _presets
-        out, applied = _presets.overlay(cfg)
-        if applied.get("applied"):
-            changes = {**(applied.get("args") or {}), **(applied.get("env") or {})}
-            note = applied.get("notice") or ""
-            say(f"[hero] saved tuning '{applied['preset']['name']}' applied: "
-                f"{' '.join(f'{k} {v}' for k, v in changes.items()) or 'the standard settings (nothing to change)'}"
-                f"{'; ' + note if note and 'identical' not in note else ''}")
-            for warning in applied.get("warnings") or []:
-                say(f"[hero] warning: {warning}")
-            if applied.get("state") == "soft":
-                say("[hero] this PC or engine changed since it was saved (" + "; ".join(applied["reasons"]) +
-                    "): a short re-check is available (hero presets recheck)")
-        elif applied.get("why_not"):
-            say(f"[hero] saved tuning '{applied['preset']['name']}' {applied['why_not']}; re-tune with hero tune auto")
-        return out
-    except Exception as e:
-        say(f"[hero] saved tuning could not be read ({type(e).__name__}); starting with the configuration as it is")
-        return cfg
-
-
-def sampling_defaults_from_config(cfg: dict) -> dict:
-    out = {}
-    block = dict(cfg.get("sampling") or {})
-    for alias, canon in SAMPLING_ALIASES.items():
-        if block.get(alias) is not None:
-            if block.get(canon) is not None:
-                raise SystemExit(f"[hero] config sampling: both {alias!r} and {canon!r} are set; they are the same "
-                                 f"setting, keep one")
-            block[canon] = block.pop(alias)
-    for key, value in block.items():
-        if value is None:
-            continue
-        number = isinstance(value, (int, float)) and not isinstance(value, bool)
-        if key == "temperature":
-            if not number or value < 0:
-                raise SystemExit(f"[hero] config sampling.temperature={value!r}: expected a number >= 0 (0 = greedy)")
-            out[key] = float(value)
-        elif key == "top_p":
-            if not number or not 0 < value <= 1:
-                raise SystemExit(f"[hero] config sampling.top_p={value!r}: expected 0 < top_p <= 1")
-            out[key] = float(value)
-        elif key == "min_p":
-            if not number or not 0 <= value <= 1:
-                raise SystemExit(f"[hero] config sampling.min_p={value!r}: expected 0 <= min_p <= 1")
-            out[key] = float(value)
-        elif key == "top_k":
-            if not number or value != int(value) or not 1 <= value <= 64:
-                raise SystemExit(f"[hero] config sampling.top_k={value!r}: the sampled path takes an integer 1..64")
-            out[key] = int(value)
-        elif key == "presence_penalty":
-            if not number or value < 0:
-                raise SystemExit(f"[hero] config sampling.presence_penalty={value!r}: expected a number >= 0")
-            out[key] = float(value)
-        elif key == "frequency_penalty":
-            if not number or value < 0:
-                raise SystemExit(f"[hero] config sampling.frequency_penalty={value!r}: expected a number >= 0")
-            out[key] = float(value)
-        elif key == "repetition_penalty":
-            if not number or value <= 0:
-                raise SystemExit(f"[hero] config sampling.repetition_penalty={value!r}: expected a number > 0 (1 = off)")
-            out[key] = float(value)
-        elif key == "penalty_last_n":
-            if not number or value != int(value) or value < 0:
-                raise SystemExit(f"[hero] config sampling.penalty_last_n={value!r}: expected a non-negative integer")
-            out[key] = int(value)
-        elif key == "seed":
-            if not number or value != int(value) or value <= 0:
-                raise SystemExit(f"[hero] config sampling.seed={value!r}: expected a positive integer")
-            out[key] = int(value)
-        elif key == "hero_tune":
-            if not isinstance(value, dict):
-                raise SystemExit(f"[hero] config sampling.hero_tune={value!r}: expected an object")
-            out[key] = {k: v for k, v in value.items() if k in ("pcie_frac", "spec_min_p", "aux_cpus")}
-        elif key == "experimental_speed_projection":
-            if not isinstance(value, bool):
-                raise SystemExit(f"[hero] config sampling.experimental_speed_projection={value!r}: expected true or "
-                                 "false (the default for requests that leave it out, when the engine has the vector)")
-            out[key] = value
-        else:
-            print(f"[hero] config sampling.{key}={value!r}: unknown key, ignored", flush=True)
     return out
 
 
@@ -7928,18 +5972,18 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     finally:
         cancelled = 0
         if a.shutdown_timeout is not None:
-            pending = svc.begin_drain()
+            pending = svc.admission.begin_drain()
             notify_lifecycle("draining", {"instance_id": svc.instance_id,
                                           "pending_requests": pending,
                                           "deadline_s": a.shutdown_timeout})
             if pending:
                 print(f"[hero] draining {pending} inference call(s) for up to {a.shutdown_timeout:g} s ...",
                       flush=True)
-            pending = svc.wait_for_drain(a.shutdown_timeout)
+            pending = svc.admission.wait_for_drain(a.shutdown_timeout)
             if pending:
                 cancelled = svc.cancel_owned_requests()
                 print(f"[hero] drain deadline expired; cancelling {cancelled} owned request(s) ...", flush=True)
-                svc.wait_for_drain(5)
+                svc.admission.wait_for_drain(5)
                 drained = False
         closers = [httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
                    hub.close if hub is not None else None]

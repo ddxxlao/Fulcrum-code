@@ -22,6 +22,8 @@ src/kernels/bf16_bits_test.cpp
 src/kernels/cpu/expert.cpp
 src/kernels/cuda/dequant_bf16.cu
 src/kernels/cuda/iq_kernels.cu
+src/kernels/cuda/iq_grouped_gemm.cuh
+src/kernels/cuda/iq_nibble.cuh
 src/kernels/cuda/native_bf16.cu
 src/kernels/cuda/native_flash_attn.cu
 src/kernels/cuda/native_gdn.cu

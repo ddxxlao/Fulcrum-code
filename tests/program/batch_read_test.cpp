@@ -1,4 +1,5 @@
 #include "hero/program/batch_read.hpp"
+#include "hero/program/command_queue.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -14,7 +15,35 @@ using hero::program::piped_read_piece;
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
 
+static void command_queue_test() {
+    hero::program::CommandQueue commands;
+    std::string line;
+    CHECK(!commands.next(line, false));
+    commands.push("GEN 1");
+    commands.push("BYIELD 7");
+    commands.push("BSTOP 3");
+    commands.push("BYIELD 9");
+    commands.push("GEN 2\r");
+    commands.push("STOP\r");
+    CHECK(commands.stopped());
+    commands.reset_stop();
+    CHECK(!commands.stopped());
+    int stopped = -1, first = -1;
+    const auto left = commands.controls([&](int slot) { stopped = slot; }, [&](int slot) {
+        if (first >= 0) return false;
+        first = slot;
+        return true;
+    });
+    CHECK(left == 3 && stopped == 3 && first == 7);
+    commands.close();
+    CHECK(commands.next(line, true) && line == "GEN 1");
+    CHECK(commands.next(line, false) && line == "BYIELD 9");
+    CHECK(commands.next(line, true) && line == "GEN 2");
+    CHECK(!commands.next(line, true));
+}
+
 int main() {
+    command_queue_test();
 
     CHECK(batch_read_piece(false, false, false, false, 2048, 8) == 0);
     CHECK(batch_read_piece(true, true, true, false, 2048, 8) == 0);

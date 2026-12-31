@@ -52,6 +52,8 @@
 #include "hero/core/defaults_026.hpp"
 #include "hero/prefill/kernels.hpp"
 #include "hero/prefill/kva.hpp"
+#include "kva_tap.hpp"
+#include "phase_timer.hpp"
 
 #include <cuda_runtime.h>
 
@@ -834,6 +836,7 @@ struct PrefillWarmer {
 };
 
 struct Prefill::Impl {
+    KvaTap kva_capture, kva_oracle;
     const core::WeightTable* wt = nullptr;
     const core::ModelGeometry* g = nullptr;
     core::SessionState* ss = nullptr;
@@ -1048,6 +1051,7 @@ void Prefill::reset() {
     release();
     impl_.reset(new Impl);
     stats_ = PrefillStats{};
+    forced_ = {};
 }
 
 void Prefill::release() {
@@ -2181,79 +2185,6 @@ void Prefill::set_ring_budget(int slots, int64_t small_max) {
 double Prefill::pinned_share() { return g_pinned_share; }
 int64_t Prefill::stream_all_min_tokens() { return stream_all_min(); }
 
-namespace {
-double g_pipe = -1.0;
-double g_pipe_req = -1.0;
-double pipe_value() {
-    if (g_pipe_req >= 0.0) return g_pipe_req;
-    if (g_pipe >= 0.0) return g_pipe;
-    static const double env = [] {
-        const char* v = std::getenv("HERO_PREFILL_PIPE");
-        return v != nullptr && v[0] != '\0' ? std::max(0.0, std::atof(v)) : 0.0;
-    }();
-    return env;
-}
-}
-void Prefill::set_pipe(double value) { g_pipe = value; }
-void Prefill::set_pipe_request(double value) { g_pipe_req = value; }
-double Prefill::pipe_setting() { return pipe_value(); }
-namespace {
-
-int64_t ratio_tokens(double ratio) { return ratio > 0.0 ? (int64_t) std::llround(std::min(ratio, 1048576.0)) : 0; }
-}
-int64_t Prefill::pipe_key(double value) { return !(value > 0.0) ? -1 : value <= 1.0 ? 0 : ratio_tokens(value); }
-
-int64_t Prefill::pipeline_chunk(int64_t n, int64_t cap, int stages, double ratio) {
-    if (stages < 2 || n <= 0 || cap <= 0) return cap;
-    const int64_t r = ratio_tokens(ratio), S1 = stages - 1;
-    if (r == 0) {
-
-        const int64_t k = (n + cap - 1) / cap;
-        const int64_t last = n - (k - 1) * cap;
-        if (k <= 1 || last < stream_all_min()) return cap;
-        const int64_t per = (n + k - 1) / k;
-        return std::min(cap, ((per + 255) / 256) * 256);
-    }
-    auto cost = [&](int64_t c) {
-        const int64_t k = (n + c - 1) / c;
-        return k * r + n + S1 * (r + std::min(c, n));
-    };
-    const int64_t today = std::min(n, cap);
-    const int64_t today_cost = cost(today);
-    const int64_t k_min = (n + cap - 1) / cap;
-    const int64_t k_max = ratio > 0.0 ? std::max<int64_t>(k_min, std::min<int64_t>(64, (n + 511) / 512)) : k_min;
-    int64_t best = today;
-    int64_t best_cost = today_cost;
-    for (int64_t k = k_min; k <= k_max; ++k) {
-        const int64_t c = std::min(cap, std::max<int64_t>(512, (((n + k - 1) / k + 255) / 256) * 256));
-        const int64_t v = cost(c);
-        if (v < best_cost) { best_cost = v; best = c; }
-    }
-    return (best < today && 100 * best_cost < 97 * today_cost) ? best : cap;
-}
-int Prefill::stage_count() const {
-    int stages = 1;
-    for (const Prefill* p = next_; p != nullptr; p = p->next_) ++stages;
-    return stages;
-}
-int64_t Prefill::plan_chunk(int64_t n) const {
-    const double pipe = pipe_value();
-    const int stages = stage_count();
-    if (pipe <= 0.0 || hand_in_ != nullptr || stages < 2) return 0;
-    return pipeline_chunk(n, impl_->T, stages, pipe > 1.0 ? pipe : 0.0);
-}
-void Prefill::force_chunk(int64_t chunk, bool single, bool planned) {
-    force_chunk_ = chunk;
-    force_single_ = single;
-    force_planned_ = planned;
-}
-void Prefill::log_plan(int64_t n, int64_t chunk, int stages) {
-    const double pipe = pipe_value();
-    std::fprintf(stderr, "hero prefill: %lld tokens in %lld-token chunks over %d stages (--prefill-pipe %s)\n",
-                 (long long) n, (long long) chunk, stages,
-                 pipe > 1.0 ? (std::to_string((long long) ratio_tokens(pipe)) + ": b/a").c_str()
-                            : "1: today's chunk count, evened out");
-}
 int64_t Prefill::chain_experts_streamed() const {
     int64_t sum = 0;
     for (const Prefill* p = this; p != nullptr; p = p->next_) sum += p->stats_.experts_streamed;
@@ -2451,204 +2382,11 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
 
 }
 
-namespace {
-
-enum PfPhase { kPfStart, kPfHc, kPfGdn, kPfQsa, kPfQsaIdx, kPfQsaSel, kPfQsaAttn, kPfRouter, kPfHostGroup, kPfGather,
-               kPfWaitCopy, kPfDequant, kPfGemmGU, kPfGemmD, kPfCombine, kPfPle, kPfKvStage, kPfGdnConv, kPfGdnRec, kPfGdnOut, kPfHcWrite,
-               kPfCount };
-const char* const kPfNames[kPfCount] = {"embed+steps", "hc read", "gdn", "qsa proj", "qsa indexer", "qsa select",
-                                        "qsa attn", "router+shared", "host grouping", "gather", "wait copy", "dequant",
-                                        "gemm gate/up", "gemm down", "combine", "ple", "kv stage", "gdn conv+gates",
-                                        "gdn recurrence", "gdn out proj", "hc write"};
-struct PfTimer {
-    bool on = std::getenv("HERO_PREFILL_TIMING") != nullptr;
-    std::vector<cudaEvent_t> ev;
-    std::vector<int> ph;
-    size_t used = 0;
-    double ms[kPfCount] = {};
-    void mark(int phase, cudaStream_t s) {
-        if (!on) return;
-        if (used == ev.size()) {
-            cudaEvent_t e = nullptr;
-            cudaEventCreate(&e);
-            ev.push_back(e);
-            ph.push_back(0);
-        }
-        ph[used] = phase;
-        cudaEventRecord(ev[used], s);
-        ++used;
-    }
-
-    void fold() {
-        if (!on || used < 2) return;
-        for (size_t i = 0; i + 1 < used; ++i) {
-            float t = 0.0f;
-            if (cudaEventElapsedTime(&t, ev[i], ev[i + 1]) == cudaSuccess) ms[ph[i]] += t;
-        }
-        std::swap(ev[0], ev[used - 1]);
-        std::swap(ph[0], ph[used - 1]);
-        used = 1;
-    }
-    ~PfTimer() {
-        for (cudaEvent_t e : ev) cudaEventDestroy(e);
-    }
-};
-
-enum PePhase { kPeIdle, kPeMoeIn, kPeMoeGemm, kPeMoeOut, kPeCount };
-const char* const kPeNames[kPeCount] = {"idle", "moe in", "moe gemm", "moe out"};
-struct PeTimer {
-    bool on = std::getenv("HERO_PREFILL_TIMING") != nullptr;
-    int dev = -1;
-    std::vector<cudaEvent_t> ev;
-    std::vector<int> ph;
-    size_t used = 0;
-    double ms[kPeCount] = {};
-    void mark(int phase, cudaStream_t s) {
-        if (!on) return;
-        if (used == ev.size()) {
-            cudaEvent_t e = nullptr;
-            cudaEventCreate(&e);
-            ev.push_back(e);
-            ph.push_back(0);
-        }
-        ph[used] = phase;
-        cudaEventRecord(ev[used], s);
-        ++used;
-    }
-    void fold() {
-        if (!on || used < 2) return;
-        for (size_t i = 0; i + 1 < used; ++i) {
-            float t = 0.0f;
-            if (cudaEventElapsedTime(&t, ev[i], ev[i + 1]) == cudaSuccess) ms[ph[i]] += t;
-        }
-        std::swap(ev[0], ev[used - 1]);
-        std::swap(ph[0], ph[used - 1]);
-        used = 1;
-    }
-    ~PeTimer() {
-        if (dev < 0) return;
-        int prev = 0;
-        cudaGetDevice(&prev);
-        cudaSetDevice(dev);
-        for (cudaEvent_t e : ev) cudaEventDestroy(e);
-        cudaSetDevice(prev);
-    }
-};
-
-struct KvaTap {
-    std::string dir;
-    bool fp32 = false;
-    std::vector<std::FILE*> f;
-    std::vector<int64_t> next_pos;
-    std::vector<float> host;
-    std::vector<uint16_t> bf;
-    std::string err;
-
-    bool open(const std::string& d, bool is_fp32) {
-        dir = d;
-        fp32 = is_fp32;
-        f.assign(128, nullptr);
-        next_pos.assign(128, 0);
-        return true;
-    }
-    void close() {
-        for (std::FILE*& p : f) { if (p != nullptr) std::fclose(p); p = nullptr; }
-    }
-
-    void begin_prompt() {
-        close();
-        if (next_pos.empty()) next_pos.assign(f.size(), 0);
-        for (int64_t& p : next_pos) p = 0;
-    }
-    std::string path(int64_t layer) const { return dir + "/L" + std::to_string((long long) layer) + ".bin"; }
-
-    bool write(int64_t layer, const float* R, int64_t T, int64_t p0, int64_t D, cudaStream_t cs) {
-        if (layer < 0 || layer >= (int64_t) f.size()) { err = "kva capture: layer out of range"; return false; }
-        if (next_pos[(size_t) layer] != p0) {
-            err = "kva capture: layer " + std::to_string((long long) layer) + " expects position " +
-                  std::to_string((long long) next_pos[(size_t) layer]) + ", got " + std::to_string((long long) p0) +
-                  " (a capture needs one cold, in-order read)";
-            return false;
-        }
-        host.resize((size_t) T * D);
-        if (cudaMemcpyAsync(host.data(), R, (size_t) T * D * 4, cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
-            cudaStreamSynchronize(cs) != cudaSuccess) {
-            err = "kva capture: the residual copy failed";
-            return false;
-        }
-        std::FILE*& p = f[(size_t) layer];
-        if (p == nullptr) {
-            p = std::fopen(path(layer).c_str(), "wb");
-            if (p == nullptr) { err = "kva capture: cannot write " + path(layer); return false; }
-        }
-        if (fp32) {
-            std::fwrite(host.data(), 4, (size_t) T * D, p);
-        } else {
-            bf.resize((size_t) T * D);
-            for (size_t i = 0; i < bf.size(); ++i) {
-                uint32_t u;
-                std::memcpy(&u, &host[i], 4);
-                u += 0x7fffu + ((u >> 16) & 1u);
-                bf[i] = (uint16_t) (u >> 16);
-            }
-            std::fwrite(bf.data(), 2, bf.size(), p);
-        }
-        std::fflush(p);
-        next_pos[(size_t) layer] = p0 + T;
-        return true;
-    }
-
-    bool read(int64_t layer, float* R, int64_t T, int64_t p0, int64_t D, cudaStream_t cs) {
-        if (layer < 0 || layer >= (int64_t) f.size()) { err = "kva oracle: layer out of range"; return false; }
-        std::FILE*& p = f[(size_t) layer];
-        if (p == nullptr) {
-            p = std::fopen(path(layer).c_str(), "rb");
-            if (p == nullptr) { err = "kva oracle: cannot read " + path(layer); return false; }
-        }
-        const int64_t n = T * D;
-        const int64_t esz = fp32 ? 4 : 2;
-        const long long off = (long long) ((int64_t) p0 * D * esz);
-#if defined(_WIN32)
-        const bool seek_ok = _fseeki64(p, off, SEEK_SET) == 0;
-#else
-        const bool seek_ok = fseeko(p, (off_t) off, SEEK_SET) == 0;
-#endif
-        if (!seek_ok) { err = "kva oracle: cannot seek " + path(layer); return false; }
-        host.resize((size_t) n);
-        if (fp32) {
-            const size_t got = std::fread(host.data(), 4, (size_t) n, p);
-            if (got != (size_t) n) {
-                err = "kva oracle: short read of " + path(layer) + " at position " + std::to_string((long long) p0) +
-                      ": wanted " + std::to_string((long long) n) + " values, got " + std::to_string((long long) got);
-                return false;
-            }
-        } else {
-            bf.resize((size_t) n);
-            const size_t got = std::fread(bf.data(), 2, (size_t) n, p);
-            if (got != (size_t) n) {
-                err = "kva oracle: short read of " + path(layer) + " at position " + std::to_string((long long) p0) +
-                      ": wanted " + std::to_string((long long) n) + " values, got " + std::to_string((long long) got);
-                return false;
-            }
-            for (size_t i = 0; i < bf.size(); ++i) {
-                const uint32_t u = (uint32_t) bf[i] << 16;
-                std::memcpy(&host[i], &u, 4);
-            }
-        }
-        if (cudaMemcpyAsync(R, host.data(), (size_t) n * 4, cudaMemcpyHostToDevice, cs) != cudaSuccess) {
-            err = "kva oracle: the upload failed";
-            return false;
-        }
-        return true;
-    }
-};
-}
-
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
     err.clear();
 
-    const int64_t forced = hand_in_ == nullptr ? std::exchange(force_chunk_, 0) : 0;
-    const bool forced_single = force_single_, forced_planned = force_planned_;
+    const auto plan = hand_in_ == nullptr ? std::exchange(forced_, ChunkPlan{}) : ChunkPlan{};
+    const int64_t forced = plan.chunk;
     Impl& m = *impl_;
     const core::OnDevice on_device(m.device);
     const core::ModelGeometry& g = *m.g;
@@ -2674,13 +2412,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const bool kva_run = kva_why_not == nullptr;
     const int64_t kva_split = std::min<int64_t>(std::max<int64_t>(kva.split, 1), g.n_layers);
     const int64_t kva_frontier = std::max<int64_t>(0, n - kva_suffix);
-    static KvaTap kva_capture;
-    static KvaTap kva_oracle;
+    auto& kva_capture = m.kva_capture;
+    auto& kva_oracle = m.kva_oracle;
     int64_t kva_positions = 0, kva_chunks = 0;
     kva_floor_ = 0;
-    if (kva.capture && kva_capture.f.empty()) kva_capture.open(kva.capture_dir, kva.capture_fp32);
+    if (kva.capture) kva_capture.open(kva.capture_dir, kva.capture_fp32);
     if (kva.capture && pos0 == 0 && hand_in_ == nullptr) kva_capture.begin_prompt();
-    if (kva_run && kva.mode == KvaConfig::Mode::Oracle && kva_oracle.f.empty())
+    if (kva_run && kva.mode == KvaConfig::Mode::Oracle)
         kva_oracle.open(kva.oracle_dir, kva.oracle_fp32);
 
     double host_sync_ms = 0, host_chunk_ms = 0, host_setup_ms = 0;
@@ -2718,9 +2456,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const int64_t planned_C = forced > 0 ? 0 : plan_chunk(n);
     const int64_t C = forced > 0 ? forced : planned_C > 0 ? planned_C : m.T;
     if (planned_C > 0 && C < std::min(n, m.T)) log_plan(n, C, stage_count());
-    const bool single_chunk = hand_in_ == nullptr ? (forced > 0 ? forced_single : n <= C) : single_chunk_;
+    const bool single_chunk = hand_in_ == nullptr ? (forced > 0 ? plan.single : n <= C) : single_chunk_;
 
-    const bool pipe_chunked = hand_in_ == nullptr ? (forced > 0 ? forced_planned : planned_C > 0 && C < std::min(n, m.T))
+    const bool pipe_chunked = hand_in_ == nullptr ? (forced > 0 ? plan.planned : planned_C > 0 && C < std::min(n, m.T))
                                                   : pipe_chunked_;
     const bool helped = single_chunk && bind_stage_helper(n);
     if (helped) std::swap(m.pp, m.help_pp);
@@ -2736,9 +2474,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             std::swap(m.pp, m.help_pp);
         }
     } help_scope{m, helped};
-    PfTimer pt;
-    PeTimer pe;
-    if (m.pp) pe.dev = m.pp->dev; else pe.on = false;
+    PhaseTimer<kPfCount> pt;
+    PhaseTimer<kPeCount> pe(m.pp ? m.pp->dev : -1);
+    if (!m.pp) pe.on = false;
     const cudaStream_t cs = (cudaStream_t) m.cs;
 
     if (m.ids_identity != nullptr) mmq::iota(m.ids_identity, m.T * K, m.cs);
@@ -4026,7 +3764,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         pt.fold();
                         if (pe.on) {
-                            int pd = 0; cudaGetDevice(&pd); cudaSetDevice(pe.dev); cudaStreamSynchronize(m.pp->s); pe.fold(); cudaSetDevice(pd);
+                            pe.fold_peer(m.pp->s);
                         }
                         if (defer_shared) {
                             pt.mark(kPfRouter, cs);
@@ -5318,7 +5056,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                              "waiting for each chunk %.0f ms, after each chunk (the draft layer, progress) %.0f ms, "
                              "PLE %.0f ms\n", host_setup_ms, host_sync_ms, host_chunk_ms, stats_.ms_ple);
         if (pe.on) {
-            int pd = 0; cudaGetDevice(&pd); cudaSetDevice(pe.dev); cudaStreamSynchronize(m.pp->s); pe.fold(); cudaSetDevice(pd);
+            pe.fold_peer(m.pp->s);
             std::string pl;
             for (int i = 0; i < kPeCount; ++i) {
                 std::snprintf(b, sizeof b, " %s %.0f", kPeNames[i], pe.ms[i]);
@@ -5463,7 +5201,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     if (!tap_layers_.empty()) { why = "the DFlash2 drafter's prompt taps"; return 0; }
     if (kva_config().on) { why = "HERO_KVA is on"; return 0; }
     if (stop_at_chunk) { why = "a batch read that yields at chunk boundaries"; return 0; }
-    if (force_chunk_ > 0) { why = "a --prefill-pipe plan sets the chunks of this read"; return 0; }
+    if (forced_.chunk > 0) { why = "a --prefill-pipe plan sets the chunks of this read"; return 0; }
 #if HERO_EXPERT_NIBBLE_BUILT
     for (int64_t l = 0; l < g.n_layers; ++l)
         if (core::nibble::layer(l).on) { why = "HERO_EXPERT_NIBBLE (the experts are 4-bit slots)"; return 0; }
@@ -5661,7 +5399,7 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
-    PfTimer pt;
+    PhaseTimer<kPfCount> pt;
 
     if (m.ids_identity) mmq::iota(m.ids_identity, m.T * K, m.cs);
 
@@ -6515,26 +6253,6 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
     return true;
 }
 
-bool Prefill::drain_pipeline(std::string& err) {
-    bool ok = true;
-
-    if (next_run_.valid()) {
-        if (!next_run_.get()) {
-            err = next_err_;
-            ok = false;
-        }
-    }
-
-    if (next_ != nullptr) {
-        std::string tail_err;
-        if (!next_->drain_pipeline(tail_err)) {
-            if (ok) err = tail_err;
-            ok = false;
-        }
-    }
-
-    return ok;
-}
 
 bool Prefill::reserve_uploads(int64_t T) {
     bool ok = true;

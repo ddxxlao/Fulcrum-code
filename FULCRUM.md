@@ -57,10 +57,15 @@ position. With dynamic LFU, each window has exactly one input.
 | `include/fulcrum/calibration.hpp` | Startup bandwidth estimate, pool measurements and fixed-point shares |
 | `include/fulcrum/cache_plan.hpp`, `src/engine/cache_plan.cpp` | Host memory budgets, NUMA page ranges, cache offsets, lending and exchanges |
 | `src/spec/` | Suffix proposals, speculative window policy and acceptance estimates |
-| `src/core/expert_source.cpp` | Read expert weights, resolve physical addresses and dispatch CPU and GPU work |
-| `src/core/verify.cpp` | Verify windows, commit backend state and collect timing samples |
+| `src/core/expert_source.cpp`, `src/core/expert_lookahead.cpp` | Read expert weights and prefetch likely routes |
+| `src/core/expert_dispatch.cpp` | Assign CPU and GPU work for routed experts |
+| `src/core/verify.cpp`, `verify_batch.cpp`, `verify_pipeline.cpp` | Verify individual, batched and pipelined windows |
+| `src/prefill/pipeline.cpp` | Plan prompt chunks and drain pending pipeline stages |
+| `include/hero/program/pipeline_window.hpp` | Track speculative stages, commits and handoffs |
+| `src/program/async_refill.hpp`, `elastic_kv.hpp` | Coordinate expert swaps and memory shared with the KV cache |
 | `src/program/options.cpp` | Parse CLI arguments, token lists and help requests |
-| `src/program/generate.cpp` | Initialize the backend, run generation and serve requests |
+| `src/program/generate.cpp`, `command_queue.cpp` | Run generation and handle native server commands |
+| `serve/admission.py`, `serve/protocol.py` | Limit concurrent requests and format OpenAI and Anthropic responses |
 | `include/fulcrum/gguf.hpp`, `src/backends/llama/` | Load GGUF weights once and stream independent text completions through llama.cpp |
 
 ## Run GGUF with llama.cpp

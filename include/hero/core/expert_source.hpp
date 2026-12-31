@@ -179,7 +179,8 @@ private:
     std::thread thread_;
     std::mutex mu_;
     std::condition_variable cv_;
-    bool quit_ = false, pending_ = false, busy_ = false;
+    enum class Phase { Idle, Queued, Running, Stopping };
+    Phase phase_ = Phase::Idle;
     int64_t layer_ = -1, n_tok_ = 0;
     const int32_t* host_res_ = nullptr;
     uint64_t sub_gen_ = 0;
