@@ -20,6 +20,15 @@ static std::vector<Option> issue_options(int64_t full_ring) {
 
 int main() {
 
+    CHECK(request_chunk(0, 512) == 0);
+    CHECK(request_chunk(257, 1024) == 512);
+    CHECK(request_chunk(std::numeric_limits<int64_t>::max(), 512) == 512);
+    CHECK(equal_chunk(1280, 1024, 256) == 768);
+    CHECK(equal_chunk(1280, 1024, 257) == 1024);
+    CHECK(equal_chunk(1280, 0, 256) == 0);
+    CHECK(biggest_chunk(2049, [](int64_t n) { return n < 1024; }) == 768);
+    CHECK(biggest_chunk(255, [](int64_t) { return true; }) == 0);
+
     Host h;
     h.page_cache = gib(14.5);
     h.h2d_gbps = 8.0;

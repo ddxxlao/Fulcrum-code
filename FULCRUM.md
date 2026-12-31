@@ -58,13 +58,21 @@ position. With dynamic LFU, each window has exactly one input.
 | `include/fulcrum/cache_plan.hpp`, `src/engine/cache_plan.cpp` | Host memory budgets, NUMA page ranges, cache offsets, lending and exchanges |
 | `src/spec/` | Suffix proposals, speculative window policy and acceptance estimates |
 | `src/core/expert_source.cpp`, `src/core/expert_lookahead.cpp` | Read expert weights and prefetch likely routes |
+| `src/core/expert_arena.cpp`, `expert_complement.cpp`, `expert_memory.cpp` | Allocate resident weights and account for host memory |
+| `src/core/expert_direct.cpp`, `expert_staging.cpp`, `expert_exchange.cpp` | Read, stage and exchange expert blobs |
 | `src/core/expert_dispatch.cpp` | Assign CPU and GPU work for routed experts |
 | `src/core/verify.cpp`, `verify_batch.cpp`, `verify_pipeline.cpp` | Verify individual, batched and pipelined windows |
 | `src/prefill/pipeline.cpp` | Plan prompt chunks and drain pending pipeline stages |
+| `src/prefill/stager.hpp`, `workers.hpp` | Manage copy buffers and background work |
+| `include/hero/program/batch_slot.hpp`, `request.hpp` | Parse generation options and commit verified batch rows |
+| `include/hero/program/layer_placement.hpp`, `prefill_plan.hpp` | Choose layer cuts and prompt chunk sizes |
 | `include/hero/program/pipeline_window.hpp` | Track speculative stages, commits and handoffs |
 | `src/program/async_refill.hpp`, `elastic_kv.hpp` | Coordinate expert swaps and memory shared with the KV cache |
 | `src/program/options.cpp` | Parse CLI arguments, token lists and help requests |
+| `src/program/startup.cpp`, `device_plan.cpp`, `model_setup.cpp` | Validate the runtime, select devices and configure the model |
 | `src/program/generate.cpp`, `command_queue.cpp` | Run generation and handle native server commands |
+| `serve/server.py`, `http_api.py`, `access.py` | Start the server, dispatch HTTP requests and check access |
+| `serve/service.py`, `native_engine.py`, `vision.py` | Run requests and manage the inference and vision processes |
 | `serve/admission.py`, `serve/protocol.py` | Limit concurrent requests and format OpenAI and Anthropic responses |
 | `include/fulcrum/gguf.hpp`, `src/backends/llama/` | Load GGUF weights once and stream independent text completions through llama.cpp |
 

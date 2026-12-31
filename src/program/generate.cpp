@@ -74,13 +74,15 @@
 #include "hero/program/batch_read.hpp"
 #include "hero/program/logits_selection.hpp"
 #include "hero/program/conv_cache.hpp"
-#include "hero/program/split_rules.hpp"
+#include "hero/program/layer_placement.hpp"
 #include "hero/program/stage_reserve.hpp"
 #include "hero/program/gpu_report.hpp"
 #include "hero/prefill/share_rules.hpp"
 #include "hero/platform/host_limits.hpp"
 #include "hero/program/split_ring.hpp"
 #include "hero/program/prefill_plan.hpp"
+#include "hero/program/request.hpp"
+#include "batch_output.hpp"
 #include "hero/program/draft_kv_plan.hpp"
 #include "hero/program/message_boundary.hpp"
 #include "hero/spec/draft_policy.hpp"
@@ -110,9 +112,6 @@
 #endif
 
 #include <cuda_runtime.h>
-#if defined(HERO_GPU_METAL)
-namespace hero::metal_engine { void set_model_shard(const char* shard1); }
-#endif
 
 #include <array>
 #include <chrono>
@@ -144,74 +143,22 @@ namespace hero::metal_engine { void set_model_shard(const char* shard1); }
 #include <set>
 #include <vector>
 
-static void emit_lp_line(const hero::core::Verifier& ver, int t, int32_t token, int k,
-                         const std::vector<int32_t>& allowed) {
-    if (k < 0) return;
-    static std::vector<float> row;
-    row.resize((size_t) ver.vocab());
-    if (!ver.copy_logits(t, row.data()) || token < 0 || (size_t) token >= row.size()) {
-        std::printf("LP nan\n");
-        return;
-    }
-    float mx = -INFINITY;
-    for (const float v : row) mx = std::max(mx, v);
-    double se = 0.0;
-    for (const float v : row) se += std::exp((double) v - (double) mx);
-    const double lse = (double) mx + std::log(se);
-    std::printf("LP %.6f", (double) row[(size_t) token] - lse);
-    if (!allowed.empty()) {
-
-        for (const int32_t id : allowed) {
-            if (id == token || id < 0 || (int64_t) id >= ver.vocab()) continue;
-            std::printf(" %d:%.6f", (int) id, (double) row[(size_t) id] - lse);
-        }
-        std::printf("\n");
-        return;
-    }
-    if (k > 0) {
-        static std::vector<int32_t> ord;
-        ord.resize(row.size());
-        for (size_t v = 0; v < row.size(); ++v) ord[v] = (int32_t) v;
-        const int kk = std::min<int>(k, (int) row.size());
-        std::partial_sort(ord.begin(), ord.begin() + kk, ord.end(),
-                          [&](int32_t a, int32_t b) { return row[(size_t) a] > row[(size_t) b]; });
-        for (int j = 0; j < kk; ++j)
-            std::printf(" %d:%.6f", ord[(size_t) j], (double) row[(size_t) ord[(size_t) j]] - lse);
-    }
-    std::printf("\n");
-}
-
 #include "hero/program/command_queue.hpp"
 #include "hero/program/pipeline_window.hpp"
 #include "nibble_cache.hpp"
+#include "startup.hpp"
+#include "diagnostics.hpp"
+#include "expert_drive.hpp"
 #include "checkpoints.hpp"
 #include "async_refill.hpp"
 #include "elastic_kv.hpp"
 
+#include "device_probes.hpp"
+#include "draft_window.hpp"
+#include "resident_swaps.hpp"
+
 namespace {
 namespace nib = hero::core::nibble;
-
-bool under_wddm() {
-#ifdef _WIN32
-    return true;
-#else
-    static const bool dxg = std::filesystem::exists("/dev/dxg");
-    return dxg;
-#endif
-}
-
-std::string vram_free_note() {
-    (void) cudaGetLastError();
-    size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return {};
-    }
-    char buf[96];
-    std::snprintf(buf, sizeof buf, " (%llu MiB of %llu MiB VRAM free on this GPU)", (unsigned long long) (free_b >> 20),
-                  (unsigned long long) (total_b >> 20));
-    return buf;
-}
 
 bool pipe_byield_nodrain_env() {
     static const bool on = [] {
@@ -276,145 +223,11 @@ bool slot_copy_batchsync_env() {
     return on;
 }
 
-bool pin_blobs_on() {
-#if (defined(HERO_USE_HIP) || defined(HERO_HIP_GFX906)) && !defined(_WIN32)
-    static const bool on = std::getenv("HERO_ARENA_MMAP") && std::getenv("HERO_ARENA_MMAP")[0] == '1';
-    return on;
-#else
-    return false;
-#endif
-}
-
-cudaError_t adapt_copy_h2d(void* dst, const void* src, size_t bytes, cudaStream_t st) {
-#if defined(HERO_USE_HIP)
-    static const bool kernel = [] {
-        const char* e = std::getenv("HERO_HIP_ADAPT_KERNEL_COPY");
-        const bool on = e != nullptr && e[0] == '1';
-        if (on) std::fprintf(stderr, "hero: HERO_HIP_ADAPT_KERNEL_COPY=1: adaptive swaps copy with a kernel, not SDMA (#884)\n");
-        return on;
-    }();
-    if (kernel && bytes % 16 == 0 && ((uintptr_t) src & 15) == 0 && ((uintptr_t) dst & 15) == 0) {
-        void* dsrc = nullptr;
-        if (cudaHostGetDevicePointer(&dsrc, const_cast<void*>(src), 0) == cudaSuccess && dsrc != nullptr) {
-            hero::kernels::copy_from_mapped((float*) dst, (const float*) dsrc, (int64_t) (bytes / 4), (void*) st);
-            return cudaGetLastError();
-        }
-        (void) cudaGetLastError();
-    }
-#endif
-    return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, st);
-}
-int pin_blobs(std::vector<std::pair<uintptr_t, uintptr_t>> r, std::vector<void*>& live) {
-    int failed = 0;
-#if (defined(HERO_USE_HIP) || defined(HERO_HIP_GFX906)) && !defined(_WIN32)
-    if (!pin_blobs_on() || r.empty()) return 0;
-    for (auto& [a, e] : r) { a &= ~(uintptr_t) 4095; e = (e + 4095) & ~(uintptr_t) 4095; }
-    std::sort(r.begin(), r.end());
-    size_t k = 0;
-    for (size_t i = 1; i < r.size(); ++i) {
-        if (r[i].first <= r[k].second) r[k].second = std::max(r[k].second, r[i].second);
-        else r[++k] = r[i];
-    }
-    r.resize(k + 1);
-    for (const auto& [a, e] : r) {
-        if (cudaHostRegister((void*) a, (size_t) (e - a), cudaHostRegisterReadOnly | cudaHostRegisterPortable) ==
-            cudaSuccess)
-            live.push_back((void*) a);
-        else {
-            (void) cudaGetLastError();
-            ++failed;
-        }
-    }
-#else
-    (void) r; (void) live;
-#endif
-    return failed;
-}
-void unpin_blobs(std::vector<void*>& v) {
-    for (void* p : v) (void) cudaHostUnregister(p);
-    (void) cudaGetLastError();
-    v.clear();
-}
-
-void rss_probe(const char* where) {
-    static const bool on = std::getenv("HERO_RSS_TRACE") != nullptr;
-    if (!on) return;
-    FILE* f = std::fopen("/proc/self/status", "r");
-    if (!f) return;
-    char line[256];
-    long long kb = -1;
-    while (std::fgets(line, sizeof line, f))
-        if (std::strncmp(line, "RssFile:", 8) == 0) { kb = std::atoll(line + 8); break; }
-    std::fclose(f);
-    std::fprintf(stderr, "hero rss: %s: RssFile %.2f GiB\n", where, (double) kb / (1024.0 * 1024.0));
-    std::fflush(stderr);
-}
-
-bool refill_blocking() {
-    static const bool v = std::getenv("HERO_REFILL_BLOCKING") != nullptr;
-    return v;
-}
-
 using Clock = std::chrono::steady_clock;
 
 static const char* pipe_dbg_env(const char* name) {
     static const bool on = [] { const char* v = std::getenv("HERO_PIPELINE_DEBUG"); return v != nullptr && v[0] != 0 && v[0] != '0'; }();
     return on ? std::getenv(name) : nullptr;
-}
-
-struct SwapHome {
-    hero::core::ExpertCache* cache;
-    cudaStream_t stream;
-    int dev;
-};
-template <class Swap, class Locate>
-bool resident_stage_swaps(hero::core::FileExpertSource& src, const std::vector<int32_t>& host_res,
-                          int64_t n_expert, std::vector<Swap>& swaps, Locate locate) {
-    if (!src.complement_ready() || swaps.empty()) return true;
-    struct Staged { int32_t layer, in, out; int64_t q; };
-    std::vector<Staged> staged;
-    std::vector<SwapHome> used;
-    std::vector<Swap> kept;
-    kept.reserve(swaps.size());
-    for (const Swap& s : swaps) {
-        if (!src.has_resident(s.layer, s.in) || src.has_resident(s.layer, s.out)) { kept.push_back(s); continue; }
-        const int64_t q = (int64_t) staged.size();
-        if (q >= src.exchange_capacity()) continue;
-        const int32_t slot = host_res[(size_t) s.layer * (size_t) n_expert + (size_t) s.out];
-        if (slot < 0) continue;
-        const SwapHome home = locate(s.layer);
-        const hero::core::OnDevice on(home.dev);
-        nib::guard_raw(s.layer, "the adaptive tier's copy back (resident_stage_swaps)");
-        if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(q, s.layer), home.cache->device_slot(slot),
-                            (size_t) hero::kernels::cpu::expert_layout().blob_bytes(s.layer), cudaMemcpyDeviceToHost,
-                            home.stream); e != cudaSuccess) {
-            std::fprintf(stderr, "hero: copy back of layer %d slot %d (device %d) failed: %s\n", (int) s.layer,
-                         (int) slot, home.dev, cudaGetErrorString(e));
-            return false;
-        }
-        bool seen = false;
-        for (const SwapHome& u : used) seen = seen || u.stream == home.stream;
-        if (!seen) used.push_back(home);
-        staged.push_back({s.layer, s.in, s.out, q});
-        kept.push_back(s);
-    }
-    if (!staged.empty()) {
-        for (const SwapHome& u : used) {
-            const hero::core::OnDevice on(u.dev);
-            if (const cudaError_t e = cudaStreamSynchronize(u.stream); e != cudaSuccess) {
-                std::fprintf(stderr, "hero: copy back sync (device %d) failed: %s\n", u.dev, cudaGetErrorString(e));
-                return false;
-            }
-        }
-        for (const Staged& x : staged)
-            if (!src.stage_exchange(x.layer, x.in, x.out, x.q)) {
-                std::fprintf(stderr, "hero: stage_exchange refused layer %d in %d out %d\n", (int) x.layer,
-                             (int) x.in, (int) x.out);
-                return false;
-            }
-    }
-    swaps.swap(kept);
-    return true;
 }
 
 using hero::program::Options;
@@ -427,111 +240,63 @@ using hero::program::checkpoint_restore;
 using hero::program::conv_state_sizes;
 using hero::program::CheckpointPool;
 using hero::program::NibbleCache;
-using hero::program::nibble_refusal;
+using hero::program::Drive;
+using hero::program::SplitDrive;
+using hero::program::drive_pool;
+using hero::program::drive_pool_multi;
+using hero::program::drive_pool_multi_invariant;
+using hero::program::drive_pool_split;
+using hero::program::drive_pool_split_invariant;
+using hero::program::ram_note;
+using hero::program::mem_sample;
+using hero::program::file_tier_activity;
+using hero::program::stage_text;
+using hero::program::drive_read_gbps;
+using hero::program::g_pl_diag;
+using hero::program::pl_diag_print;
+using hero::program::launch_blocking;
+using hero::program::g_req_vram_free_mib;
+using hero::program::kVramSafeMib;
+using hero::program::stall_report;
+using hero::program::mem_mark;
+using hero::program::print_startup_gpu_report;
+using hero::program::StageThreads;
 using hero::program::nibble_max_slot_bytes;
 using hero::program::parse_i64_list;
 using hero::program::usage;
 
-int chain_tail(const hero::spec::SuffixDrafter& sfx, const int32_t* pending, int n_pending, std::vector<int32_t>& tail) {
-    const std::vector<int32_t>& h = sfx.history();
-    const int keep = std::max(0, std::min((int) h.size(), 64 - n_pending));
-    tail.assign(h.end() - keep, h.end());
-    tail.insert(tail.end(), pending, pending + n_pending);
-    return (int) tail.size();
-}
-
-void extra_sources_reset() {
-    for (auto& src : hero::spec::extra_draft_sources()) src->reset();
-}
-void extra_sources_append(const int32_t* t, size_t n) {
-    for (auto& src : hero::spec::extra_draft_sources()) src->append(t, n);
-}
-
-struct Drive {
-    hero::core::ExpertDispatch d;
-    double cpu_ms = 0;
-    int64_t calls = 0;
-
-    std::FILE* routing = nullptr;
-};
-
-void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd, int64_t k,
-                float* out) {
-    Drive* t = (Drive*) user;
-    const Clock::time_point a = Clock::now();
-    hero::core::expert_pool_dispatch(&t->d, x_f, ids, weights, n_embd, k, out);
-    t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();
-    ++t->calls;
-
-    if (t->routing != nullptr) {
-
-        const int32_t layer_idx = (int32_t) (t->d.layers - 1);
-        if (layer_idx < 0 || layer_idx >= 48) {
-            std::fprintf(stderr, "hero generate: the routing trace saw layer %d, outside 0..47\n", layer_idx);
-            return;
-        }
-        const int32_t rec[2] = {layer_idx, (int32_t) k};
-        std::fwrite(rec, sizeof rec, 1, t->routing);
-        std::fwrite(ids, sizeof(int32_t), (size_t) k, t->routing);
-        std::fwrite(weights, sizeof(float), (size_t) k, t->routing);
-    }
-}
-
-void drive_pool_multi_impl(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
-                           int64_t layer, hero::kernels::cpu::NativeArithmetic arithmetic) {
-    Drive* t = (Drive*) user;
-    t->d.layers = layer;
-    const Clock::time_point a = Clock::now();
-    hero::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out, arithmetic);
-    t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();
-    ++t->calls;
-
-    if (t->routing != nullptr && layer >= 0 && layer < 48) {
-        for (int64_t tok = 0; tok < n_tok; ++tok) {
-            const int32_t rec[2] = {(int32_t) layer, (int32_t) k};
-            std::fwrite(rec, sizeof rec, 1, t->routing);
-            std::fwrite(ids + tok * k, sizeof(int32_t), (size_t) k, t->routing);
-            static const float one[64] = {};
-            std::fwrite(one, sizeof(float), (size_t) k, t->routing);
-        }
-    }
-}
-
-void drive_pool_multi(void* u, const float* x, const int32_t* ids, int64_t n, int64_t k, float* out, int64_t l) {
-    drive_pool_multi_impl(u, x, ids, n, k, out, l, hero::kernels::cpu::NativeArithmetic::Default);
-}
-void drive_pool_multi_invariant(void* u, const float* x, const int32_t* ids, int64_t n, int64_t k, float* out, int64_t l) {
-    drive_pool_multi_impl(u, x, ids, n, k, out, l, hero::kernels::cpu::NativeArithmetic::WindowInvariant);
-}
-
-struct SplitDrive {
-    static constexpr int kMax = 8;
-    Drive* base = nullptr;
-    int n = 0;
-    int64_t end[kMax] = {};
-    hero::core::GpuPlanSink* plan[kMax] = {};
-    const uint8_t* cache_base[kMax] = {};
-    const uint64_t* cache_slot_off[kMax] = {};
-    int pcie_num[kMax] = {};
-};
-void drive_pool_split_impl(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
-                           int64_t layer, hero::kernels::cpu::NativeArithmetic arithmetic) {
-    SplitDrive* s = (SplitDrive*) user;
-    int st = 0;
-    while (st + 1 < s->n && layer >= s->end[st]) ++st;
-    Drive& d = *s->base;
-    d.d.plan = s->plan[st];
-    d.d.cache_base = s->cache_base[st];
-    d.d.cache_slot_off = s->cache_slot_off[st];
-    d.d.pcie_num = s->pcie_num[st];
-    drive_pool_multi_impl(s->base, x_f, ids, n_tok, k, out, layer, arithmetic);
-}
-void drive_pool_split(void* u, const float* x, const int32_t* ids, int64_t n, int64_t k, float* out, int64_t l) {
-    drive_pool_split_impl(u, x, ids, n, k, out, l, hero::kernels::cpu::NativeArithmetic::Default);
-}
-void drive_pool_split_invariant(void* u, const float* x, const int32_t* ids, int64_t n, int64_t k, float* out, int64_t l) {
-    drive_pool_split_impl(u, x, ids, n, k, out, l, hero::kernels::cpu::NativeArithmetic::WindowInvariant);
-}
+using hero::program::emit_lp_line;
+using hero::program::under_wddm;
+using hero::program::vram_free_note;
+using hero::program::rss_probe;
+using hero::program::load_control_vectors;
+using hero::program::chain_tail;
+using hero::program::extra_sources_reset;
+using hero::program::extra_sources_append;
+using hero::program::gated_proposal_usable;
+using hero::program::GatedDraftLimit;
+using hero::program::prepare_gated_window;
+using hero::program::pcie_auto_split_ok;
+using hero::program::decode_defaults_arch_ok;
+using hero::program::mtp_first_default_on;
+using hero::program::pcie_share_gfx12_default;
+using hero::program::pcie_auto_fork_arch_ok;
+using hero::program::measure_pool_affinity;
+using hero::program::ple_direct_rows_per_s;
+using hero::program::pin_blobs_on;
+using hero::program::adapt_copy_h2d;
+using hero::program::pin_blobs;
+using hero::program::unpin_blobs;
+using hero::program::refill_blocking;
+using hero::program::SwapHome;
+using hero::program::resident_stage_swaps;
+using hero::program::adapt_nowait;
+using hero::program::adapt_lag;
+using hero::program::adapt_overlap;
+using hero::program::adapt_evict_sync;
+using hero::program::res_check;
+using hero::program::res_patch_pairs;
+using hero::program::res_pairs_alloc;
 
 struct GpuStage {
     int dev = 0;
@@ -555,1706 +320,62 @@ struct GpuStage {
     int32_t* mrope = nullptr;
 };
 
-static std::string ram_note(const std::optional<hero::core::HostMemoryReading>& mem) {
-    if (!mem) return "RAM telemetry unavailable";
-    return std::to_string(mem->available >> 20) + " MiB available, source " + hero::core::memory_source_name(mem->source);
-}
-
-struct MemSample {
-    unsigned long long faults = 0, rss_mib = 0, avail_mib = 0, commit_mib = 0;
-};
-MemSample mem_sample() {
-    MemSample m;
-#if defined(_WIN32)
-    PROCESS_MEMORY_COUNTERS pmc{};
-    if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc)) {
-        m.faults = pmc.PageFaultCount;
-        m.rss_mib = pmc.WorkingSetSize >> 20;
-        m.commit_mib = pmc.PagefileUsage >> 20;
-    }
-    MEMORYSTATUSEX ms{};
-    ms.dwLength = sizeof ms;
-    if (GlobalMemoryStatusEx(&ms)) m.avail_mib = ms.ullAvailPhys >> 20;
-#else
-    if (std::FILE* f = std::fopen("/proc/self/stat", "r")) {
-        char buf[4096];
-        const size_t n = std::fread(buf, 1, sizeof buf - 1, f);
-        buf[n] = 0;
-        std::fclose(f);
-        const char* s = std::strrchr(buf, ')');
-        for (int field = 2; s && field < 12; ++field) s = std::strchr(s + 1, ' ');
-        if (s) m.faults = std::strtoull(s + 1, nullptr, 10);
-    }
-    auto kb = [](const char* path, const char* key) -> unsigned long long {
-        unsigned long long v = 0;
-        if (std::FILE* f = std::fopen(path, "r")) {
-            char line[256];
-            const size_t kl = std::strlen(key);
-            while (std::fgets(line, sizeof line, f))
-                if (std::strncmp(line, key, kl) == 0) { v = std::strtoull(line + kl, nullptr, 10); break; }
-            std::fclose(f);
-        }
-        return v;
-    };
-    m.rss_mib = kb("/proc/self/status", "VmRSS:") >> 10;
-    m.commit_mib = kb("/proc/self/status", "VmSwap:") >> 10;
-    m.avail_mib = kb("/proc/meminfo", "MemAvailable:") >> 10;
-#endif
-    return m;
-}
-
-static uint64_t file_tier_activity() {
-#if defined(__linux__)
-    uint64_t total = 0;
-    if (FILE* f = std::fopen("/proc/self/stat", "r")) {
-        char buf[1024] = {};
-        const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
-        std::fclose(f);
-        const char* p = std::strrchr(buf, ')');
-        if (p != nullptr && n > 0) {
-
-            unsigned long long majflt = 0;
-            if (std::sscanf(p + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %llu", &majflt) == 1) total += majflt;
-        }
-    }
-    if (FILE* f = std::fopen("/proc/self/io", "r")) {
-        char line[256];
-        while (std::fgets(line, sizeof(line), f) != nullptr) {
-            unsigned long long v = 0;
-            if (std::sscanf(line, "read_bytes: %llu", &v) == 1) total += v >> 20;
-        }
-        std::fclose(f);
-    }
-    return total;
-#elif defined(_WIN32)
-
-    uint64_t total = 0;
-    IO_COUNTERS io{};
-    if (GetProcessIoCounters(GetCurrentProcess(), &io)) total += io.ReadTransferCount >> 20;
-    PROCESS_MEMORY_COUNTERS pmc{};
-
-    if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc)) total += pmc.PageFaultCount >> 3;
-    return total;
-#else
-    return 0;
-#endif
-}
-
-std::string stage_text() {
-    const hero::core::Progress& p = hero::core::progress();
-    std::string s = std::string(p.where.load()) + " " + std::to_string((long long) p.detail.load());
-    if (const int64_t c = p.chunk.load(); c >= 0) s += " of the prompt chunk from token " + std::to_string((long long) c);
-    return s;
-}
-
-#if !defined(_WIN32)
-
-int on_rotational_disk(const std::string& path, std::string& dev) {
-    struct stat st{};
-    if (::stat(path.c_str(), &st) != 0) return -1;
-    char sys[64];
-    std::snprintf(sys, sizeof sys, "/sys/dev/block/%u:%u", (unsigned) major(st.st_dev), (unsigned) minor(st.st_dev));
-    std::error_code ec;
-    std::filesystem::path p = std::filesystem::canonical(sys, ec);
-    for (int up = 0; !ec && up < 2; ++up, p = p.parent_path()) {
-        std::ifstream q(p / "queue" / "rotational");
-        int r = -1;
-        if (q >> r) {
-            dev = p.filename().string();
-            return r;
-        }
-    }
-    return -1;
-}
-
-void disk_wait_threads(std::FILE* f) {
-    std::map<std::string, int> where;
-    int waiting = 0, threads = 0;
-    std::error_code ec;
-    for (const auto& e : std::filesystem::directory_iterator("/proc/self/task", ec)) {
-        ++threads;
-        std::ifstream st(e.path() / "stat");
-        std::string line;
-        std::getline(st, line);
-        const size_t rp = line.rfind(')');
-        if (rp == std::string::npos || rp + 2 >= line.size() || line[rp + 2] != 'D') continue;
-        ++waiting;
-        std::ifstream w(e.path() / "wchan");
-        std::string wc;
-        std::getline(w, wc);
-        ++where[wc.empty() || wc == "0" ? "?" : wc];
-    }
-    if (threads == 0) return;
-    std::string list;
-    for (const auto& [name, n] : where) list += (list.empty() ? " (" : ", ") + name + " x" + std::to_string(n);
-    if (!list.empty()) list += ")";
-    std::fprintf(f, "  threads waiting on the disk (state D): %d of %d%s%s\n", waiting, threads, list.c_str(),
-                 waiting > 0 ? " - the engine is waiting for the drive: a rotational or failing disk with --ple-io "
-                               "direct (#605: --ple-io ram), or a drive too slow for the reads asked of it" : "");
-}
-#endif
-
-double drive_read_gbps(const std::string& path, std::string& why) {
-    if (const char* e = std::getenv("HERO_SSD_GBPS"); e != nullptr && std::atof(e) > 0.0) {
-        why = "HERO_SSD_GBPS";
-        return std::atof(e);
-    }
-#if !defined(_WIN32)
-    std::string dev;
-    const int rot = on_rotational_disk(path, dev);
-    if (rot == 1) { why = dev + " is a rotational disk"; return 0.15; }
-    if (rot == 0 && dev.rfind("nvme", 0) == 0) { why = dev + " is NVMe"; return 2.5; }
-    if (rot == 0) { why = dev + " is a SATA-class SSD (assumed)"; return 0.45; }
-#endif
-    why = "assumed";
-    return 1.5;
-}
-
-struct PlDiag {
-    hero::core::Verifier* v[2][2] = {};
-    std::atomic<int> a_seq{0}, a_bits{0}, b_bits{0}, d_bits{0}, chain_kind{0}, doomed{0}, ending{0}, chain_live{0};
-    std::atomic<long long> iters{0};
-};
-PlDiag g_pl_diag;
-void pl_diag_print(std::FILE* f) {
-    PlDiag& d = g_pl_diag;
-    auto bits = [](int b, char* o) {
-        std::snprintf(o, 16, "%c%c%c%c%c%c", b & 1 ? 'R' : '-', b & 2 ? 'L' : '-', b & 4 ? 'F' : '-', b & 8 ? 'C' : '-',
-                      b & 16 ? 'S' : '-', b & 32 ? 'V' : '-');
-        return (const char*) o;
-    };
-    char ba[16], bb[16], bd[16];
-    std::fprintf(f, "  pipelined loop: %lld iterations; A seq %d [%s] B [%s] D [%s] (Ready Launched Finished Committed "
-                    "S1-launched S1-done); chain kind %d live %d; doomed %d ending %d\n", d.iters.load(), d.a_seq.load(),
-                 bits(d.a_bits.load(), ba), bits(d.b_bits.load(), bb), bits(d.d_bits.load(), bd), d.chain_kind.load(),
-                 d.chain_live.load(), d.doomed.load(), d.ending.load());
-    const char* names[2][2] = {{"stage 0 even", "stage 0 odd"}, {"stage 1 even", "stage 1 odd"}};
-    for (int st = 0; st < 2; ++st)
-        for (int par = 0; par < 2; ++par)
-            if (d.v[st][par] != nullptr) d.v[st][par]->diag_pipelined(f, names[st][par]);
-}
-
-bool launch_blocking() {
-#if defined(HERO_USE_HIP) || defined(HERO_HIP_GFX906)
-    return false;
-#else
-    const char* v = std::getenv("CUDA_LAUNCH_BLOCKING");
-    return v != nullptr && std::atoi(v) != 0;
-#endif
-}
-
-std::atomic<int64_t> g_req_vram_free_mib{-1};
-constexpr int64_t kVramSafeMib =
-#ifdef _WIN32
-    1024;
-#else
-    512;
-#endif
-
-void stall_report(std::FILE* f, uint64_t layers_during) {
-    hero::core::Progress& p = hero::core::progress();
-    std::fprintf(f, "hero serve: stall report (engine %s): stage \"%s\" for %lld s; %llu layers served since the "
-                    "last finished step (0 = stopped, more = slow)\n", HERO_VERSION, stage_text().c_str(),
-                 (long long) ((hero::core::progress_now_ms() - p.since_ms.load()) / 1000),
-                 (unsigned long long) layers_during);
-    if (const int64_t vf = g_req_vram_free_mib.load(); vf >= 0) {
-        std::fprintf(f, "  VRAM free when this request began: %lld MiB%s\n", (long long) vf,
-                     vf >= kVramSafeMib ? "" : " - LOW: a card this full can page GPU memory to system RAM (decode "
-                     "falls to a few tok/s, then a window never finishes, #2065); a larger --vram-reserve-mib, a "
-                     "smaller --max-context, or 'Prefer No Sysmem Fallback' for the engine in the NVIDIA control panel "
-                     "(docs/DETAILS.md) leaves room");
-    }
-    for (int pass = 0; pass < 2; ++pass) {
-        if (pass == 1) {
-            std::this_thread::sleep_for(std::chrono::seconds(2));
-            std::fprintf(f, "  2 s later:\n");
-        }
-        if (auto fn = hero::core::diag_pool_fn().load()) fn(f);
-        if (auto fn = hero::core::diag_verify_fn().load()) fn(f);
-        if (auto fn = hero::core::diag_pipeline_fn().load()) fn(f);
-#if !defined(_WIN32)
-        disk_wait_threads(f);
-#endif
-        const MemSample m = mem_sample();
-        std::fprintf(f, "  memory: %llu MiB resident, %llu MiB %s, %llu MiB RAM available; %llu %s\n", m.rss_mib,
-                     m.commit_mib,
-#if defined(_WIN32)
-                     "committed", m.avail_mib, m.faults, "page faults so far"
-#else
-                     "in swap", m.avail_mib, m.faults, "major page faults so far"
-#endif
-        );
-        std::fflush(f);
-    }
-#if defined(_WIN32)
-
-    if (HMODULE dbg = LoadLibraryA("dbghelp.dll")) {
-        using Fn = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, int, void*, void*, void*);
-        if (auto write = (Fn) GetProcAddress(dbg, "MiniDumpWriteDump")) {
-            char path[64];
-            std::snprintf(path, sizeof path, "hero-stall-%lu.dmp", (unsigned long) GetCurrentProcessId());
-            HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (h != INVALID_HANDLE_VALUE) {
-                const int kThreadInfo = 0x1000;
-                const BOOL ok = write(GetCurrentProcess(), GetCurrentProcessId(), h, kThreadInfo, nullptr, nullptr, nullptr);
-                CloseHandle(h);
-                char full[MAX_PATH];
-                if (!GetFullPathNameA(path, MAX_PATH, full, nullptr)) std::snprintf(full, sizeof full, "%s", path);
-                std::fprintf(f, "  %s the thread stacks to %s (attach it to the issue)\n", ok ? "wrote" : "could not write",
-                             full);
-            }
-        }
-    }
-#endif
-}
-
-void mem_mark(const char* where) {
-    static const char* const env = std::getenv("HERO_TRACE");
-    if (env == nullptr) return;
-    size_t free_b = 0, total_b = 0;
-    cudaMemGetInfo(&free_b, &total_b);
-    std::fprintf(stderr, "hero trace: %lld MiB free after %s\n", (long long) (free_b >> 20), where);
-
-    if (env[0] == '2') {
-        const cudaError_t sync_e = cudaDeviceSynchronize();
-        const cudaError_t last_e = cudaGetLastError();
-        std::fprintf(stderr, "hero trace: device %s after %s (sync: %s, last error: %s)\n",
-                     sync_e == cudaSuccess && last_e == cudaSuccess ? "ok" : "ERROR", where, cudaGetErrorString(sync_e),
-                     cudaGetErrorString(last_e));
-    }
-}
-
-bool adapt_nowait() {
-    static const bool v = [] { const char* e = std::getenv("HERO_ADAPT_NOWAIT"); return e && e[0] == '1'; }();
-    return v;
-}
-
-int adapt_lag() {
-    static const int v = [] { const char* e = std::getenv("HERO_ADAPT_LAG"); return e ? std::max(1, std::atoi(e)) : 1; }();
-    return v;
-}
-
-bool adapt_overlap() {
-    static const bool v = [] {
-        const char* e = std::getenv("HERO_ADAPT_OVERLAP");
-
-        return e && e[0] == '1';
-    }();
-    return v;
-}
-
-bool adapt_evict_sync() {
-    static const bool v = [] { const char* e = std::getenv("HERO_ADAPT_EVICT_SYNC"); return e == nullptr || std::atoi(e) != 0; }();
-    return v;
-}
-
-int64_t res_check(const int32_t* d_res, const std::vector<int32_t>& host_res, std::vector<int32_t>& back,
-                  int64_t n_expert, int64_t window) {
-    if (cudaMemcpy(back.data(), d_res, host_res.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
-        std::fprintf(stderr, "hero: res check: the read-back failed: %s\n", cudaGetErrorString(cudaGetLastError()));
-        return 0;
-    }
-    static int printed = 0;
-    int64_t bad = 0;
-    for (size_t i = 0; i < host_res.size(); ++i)
-        if (back[i] != host_res[i]) {
-            ++bad;
-            if (printed < 20) {
-                ++printed;
-                std::fprintf(stderr, "hero: res check: window %lld layer %lld expert %lld: host %d, device %d\n",
-                             (long long) window, (long long) (i / (size_t) n_expert), (long long) (i % (size_t) n_expert),
-                             (int) host_res[i], (int) back[i]);
-            }
-        }
-    return bad;
-}
-
-static void print_startup_gpu_report(const std::vector<int>& devices) {
-    namespace gr = hero::program::gpu_report;
-    std::vector<gr::Card> cards;
-    int count = 0, prev = 0;
-    if (cudaGetDeviceCount(&count) != cudaSuccess) { (void) cudaGetLastError(); return; }
-    if (cudaGetDevice(&prev) != cudaSuccess) { (void) cudaGetLastError(); prev = 0; }
-    std::vector<int> seen;
-    for (const int d : devices) {
-        if (d < 0 || d >= count || std::find(seen.begin(), seen.end(), d) != seen.end()) continue;
-        seen.push_back(d);
-        if (cudaSetDevice(d) != cudaSuccess) { (void) cudaGetLastError(); continue; }
-        size_t free_b = 0, total_b = 0;
-        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) { (void) cudaGetLastError(); continue; }
-        gr::Card c;
-        c.index = d;
-        c.free_mib = (uint64_t) (free_b >> 20);
-        c.total_mib = (uint64_t) (total_b >> 20);
-        cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, d) == cudaSuccess) c.name = prop.name;
-        else (void) cudaGetLastError();
-#if !defined(HERO_USE_HIP) && !defined(HERO_HIP_GFX906) && !defined(HERO_GPU_METAL)
-        char bus[64] = {};
-        if (cudaDeviceGetPCIBusId(bus, (int) sizeof bus, d) == cudaSuccess) c.processes_known = gr::query_other_processes(bus, c.processes);
-        else (void) cudaGetLastError();
-#endif
-        cards.push_back(std::move(c));
-    }
-    if (prev >= 0 && prev < count) (void) cudaSetDevice(prev);
-    (void) cudaGetLastError();
-    if (cards.empty()) return;
-#if defined(_WIN32)
-    const uint32_t self = (uint32_t) GetCurrentProcessId();
-#else
-    const uint32_t self = (uint32_t) getpid();
-#endif
-    std::fprintf(stderr, "hero generate: GPU memory right now (best effort):\n%s\n",
-                 gr::format_gpu_memory_report(cards, self).c_str());
-}
-
-int64_t res_patch_pairs(const std::vector<int32_t>& idx, const std::vector<int32_t>& host_res, int32_t* pairs, size_t cap) {
-    if (pairs == nullptr || idx.size() > cap) return -1;
-    for (size_t k = 0; k < idx.size(); ++k) {
-        pairs[2 * k] = idx[k];
-        pairs[2 * k + 1] = host_res[(size_t) idx[k]];
-    }
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    return (int64_t) idx.size();
-}
-
-int32_t* res_pairs_alloc(size_t cap, const std::vector<int>& devs) {
-    void* p = nullptr;
-    if (cudaHostAlloc(&p, cap * 2 * sizeof(int32_t), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return nullptr;
-    }
-    for (int dev : devs) {
-        const hero::core::OnDevice on(dev);
-        void* d = nullptr;
-        if (cudaHostGetDevicePointer(&d, p, 0) != cudaSuccess || d != p) {
-            (void) cudaGetLastError();
-            cudaFreeHost(p);
-            return nullptr;
-        }
-    }
-    return (int32_t*) p;
-}
-
 uint64_t fnv1a(const void* data, size_t n, uint64_t h = 1469598103934665603ull) {
     const uint8_t* p = (const uint8_t*) data;
     for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; }
     return h;
 }
 
-class StageThreads {
-public:
-    StageThreads() = default;
-    StageThreads(const StageThreads&) = delete;
-    StageThreads& operator=(const StageThreads&) = delete;
-    ~StageThreads() {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            stop_ = true;
-        }
-        go_.notify_all();
-        for (std::thread& t : threads_) t.join();
-    }
-    void run(size_t n, const std::function<void(size_t)>& job) {
-        if (n == 0) return;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            while (threads_.size() + 1 < n) {
-                const size_t k = threads_.size() + 1;
-                threads_.emplace_back([this, k] { loop(k); });
-            }
-            job_ = &job;
-            n_ = n;
-            pending_ = n - 1;
-            ++round_;
-        }
-        go_.notify_all();
-        job(0);
-        std::unique_lock<std::mutex> lk(mu_);
-        done_.wait(lk, [&] { return pending_ == 0; });
-        job_ = nullptr;
-    }
-    static void spread_current_thread() {
-#if defined(__linux__)
-
-        cpu_set_t all;
-        CPU_ZERO(&all);
-        for (int c = 0; c < CPU_SETSIZE; ++c) CPU_SET(c, &all);
-        (void) sched_setaffinity(0, sizeof all, &all);
-        hero::aux_cpus::pin_current_thread();
-#endif
-    }
-private:
-    void loop(size_t k) {
-        hero::platform::name_this_thread("hero-ckpt", (int) k);
-        spread_current_thread();
-        uint64_t seen = 0;
-        std::unique_lock<std::mutex> lk(mu_);
-        for (;;) {
-            go_.wait(lk, [&] { return stop_ || round_ != seen; });
-            if (stop_) return;
-            seen = round_;
-            if (k >= n_) continue;
-            const std::function<void(size_t)>* job = job_;
-            lk.unlock();
-            (*job)(k);
-            lk.lock();
-            if (--pending_ == 0) done_.notify_all();
-        }
-    }
-    std::mutex mu_;
-    std::condition_variable go_, done_;
-    std::vector<std::thread> threads_;
-    const std::function<void(size_t)>* job_ = nullptr;
-    size_t n_ = 0, pending_ = 0;
-    uint64_t round_ = 0;
-    bool stop_ = false;
-};
-
-bool load_control_vectors(const Options& o, const hero::core::ModelGeometry& g, std::string& summary,
-                          uint64_t& digest, std::string& err) {
-    const int64_t L = g.n_layers, N = g.n_embd;
-    std::vector<float> data((size_t) (L * N), 0.0f);
-    std::vector<bool> have((size_t) L, false);
-    for (const auto& [path, scale] : o.cvec_files) {
-        try {
-            hero::GgufFile f(path);
-            const hero::MetaValue* arch = f.get("general.architecture");
-            if (arch == nullptr || arch->s != "controlvector") {
-                err = path + ": not a control vector GGUF (general.architecture is not 'controlvector')";
-                return false;
-            }
-            const hero::MetaValue* hint = f.get("controlvector.model_hint");
-            if (hint != nullptr && hint->s != "qwen4exp")
-                std::fprintf(stderr, "hero generate: %s was made for '%s', not qwen4exp\n", path.c_str(), hint->s.c_str());
-            int found = 0;
-            for (const hero::TensorInfo& t : f.tensors()) {
-                if (t.name.rfind("direction.", 0) != 0) continue;
-                const long l = std::strtol(t.name.c_str() + 10, nullptr, 10);
-                if (l < 1 || l >= L) continue;
-                if (t.type != 0 || t.elements() != (uint64_t) N) {
-                    err = path + ": " + t.name + " must be " + std::to_string((long long) N) + " f32";
-                    return false;
-                }
-                const float* src = reinterpret_cast<const float*>(f.tensor_data(t));
-                for (int64_t j = 0; j < N; ++j) data[(size_t) (l * N + j)] += scale * src[j];
-                have[(size_t) l] = true;
-                ++found;
-            }
-            if (found == 0) { err = path + ": no direction.<layer> tensors"; return false; }
-        } catch (const std::exception& e) {
-            err = e.what();
-            return false;
-        }
-    }
-    const int first = o.cvec_first <= 0 ? 1 : o.cvec_first;
-    const int last = (o.cvec_last <= 0 || o.cvec_last >= L) ? (int) L - 1 : o.cvec_last;
-    const int single = o.cvec_mode == 0 ? o.cvec_single : -1;
-    if (single >= 0 && (single >= L || !have[(size_t) single])) {
-        err = "--cvec-dir single:" + std::to_string(single) + ": the vector has no direction for that layer";
-        return false;
-    }
-    std::vector<float> dir((size_t) (L * N), 0.0f), s((size_t) L, 0.0f);
-    int steered = 0;
-    for (int64_t l = first; l <= last; ++l) {
-        const int64_t src = single >= 0 ? single : l;
-        if (!have[(size_t) src]) continue;
-        const float* d = data.data() + (size_t) (src * N);
-        if (o.cvec_mode == 0) {
-            double nrm = 0.0;
-            for (int64_t j = 0; j < N; ++j) nrm += (double) d[j] * d[j];
-            nrm = std::sqrt(nrm);
-            if (nrm <= 0.0) continue;
-            s[(size_t) l] = (float) nrm;
-            for (int64_t j = 0; j < N; ++j) dir[(size_t) (l * N + j)] = (float) (d[j] / nrm);
-        } else {
-            s[(size_t) l] = 1.0f;
-            std::copy(d, d + N, dir.begin() + (size_t) (l * N));
-        }
-        ++steered;
-    }
-    if (steered == 0) { err = "the control vector has no direction in layers " + std::to_string(first) + ".." + std::to_string(last); return false; }
-    if (!hero::kernels::cvec_upload(dir, s, o.cvec_mode, first, last, N, g.hc, err)) return false;
-    {
-        hero::core::SessionIdentityBuilder b(0x43564543ull);
-        b.i64("mode", o.cvec_mode);
-        b.i64("first", first);
-        b.i64("last", last);
-        b.i64("single", single);
-        b.bytes("dir", dir.data(), dir.size() * sizeof(float));
-        b.bytes("scale", s.data(), s.size() * sizeof(float));
-        digest = b.digest();
-        if (digest == 0) digest = 1;
-    }
-    summary = std::string(o.cvec_mode == 0 ? "project" : "add") + ":" + std::to_string(first) + "-" + std::to_string(last) +
-              (single >= 0 ? ":single" + std::to_string(single) : "");
-
-    std::fprintf(stderr, "hero generate: control vector mode = %s, dir = %s, layers %d..%d (%d steered)\n",
-                 o.cvec_mode == 0 ? "project" : "add", single >= 0 ? "single" : "per-layer", first, last, steered);
-    return true;
 }
 
-static bool pcie_auto_split_ok() {
-    static const bool on = [] { const char* v = std::getenv("HERO_PCIE_AUTO_SPLIT"); return v != nullptr && std::atoi(v) != 0; }();
-    return on;
-}
-
-[[maybe_unused]] static bool decode_defaults_arch_ok() {
-#if defined(HERO_USE_HIP)
-    int dev = 0;
-    cudaDeviceProp p{};
-    return cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
-           hero::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName);
-#else
-    return true;
-#endif
-}
-
-[[maybe_unused]] static bool mtp_first_default_on() {
-#if defined(HERO_USE_HIP)
-    return decode_defaults_arch_ok();
-#else
-    return false;
-#endif
-}
-
-[[maybe_unused]] static bool pcie_share_gfx12_default() {
-#if defined(HERO_USE_HIP)
-    return decode_defaults_arch_ok();
-#else
-    return false;
-#endif
-}
-
-[[maybe_unused]] static bool pcie_auto_fork_arch_ok() {
-#if defined(HERO_USE_HIP)
-    const char* pfd = std::getenv("HERO_PCIE_FRAC_DEFAULT");
-    return pfd != nullptr && std::strcmp(pfd, "auto") == 0;
-#else
-    return false;
-#endif
-}
-
-double g_last_h2d_gbps = -1.0;
-double probe_pcie_h2d_gbps(std::string* samples = nullptr) {
-    constexpr size_t kBytes = 256ull << 20;
-    constexpr int kBursts = 4;
-    void* h = nullptr;
-    void* d = nullptr;
-    if (cudaMallocHost(&h, kBytes) != cudaSuccess) return -1.0;
-    if (cudaMalloc(&d, kBytes) != cudaSuccess) {
-        cudaFreeHost(h);
-        return -1.0;
-    }
-    std::memset(h, 0, kBytes);
-    cudaMemcpyAsync(d, h, kBytes, cudaMemcpyHostToDevice);
-    float ms[kBursts] = {};
-#if defined(HERO_USE_HIP) && defined(_WIN32)
-
-    bool ok = cudaDeviceSynchronize() == cudaSuccess;
-    for (int b = 0; b < kBursts && ok; ++b) {
-        const Clock::time_point t0 = Clock::now();
-        cudaMemcpyAsync(d, h, kBytes, cudaMemcpyHostToDevice);
-        ok = cudaDeviceSynchronize() == cudaSuccess;
-        ms[b] = (float) std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-    }
-#else
-
-    cudaEvent_t ev[kBursts + 1];
-    int n_ev = 0;
-    while (n_ev <= kBursts && cudaEventCreate(&ev[n_ev]) == cudaSuccess) ++n_ev;
-    bool ok = n_ev == kBursts + 1;
-    if (ok) {
-        cudaEventRecord(ev[0]);
-        for (int b = 0; b < kBursts; ++b) {
-            cudaMemcpyAsync(d, h, kBytes, cudaMemcpyHostToDevice);
-            cudaEventRecord(ev[b + 1]);
-        }
-        ok = cudaEventSynchronize(ev[kBursts]) == cudaSuccess;
-        for (int b = 0; b < kBursts && ok; ++b) ok = cudaEventElapsedTime(&ms[b], ev[b], ev[b + 1]) == cudaSuccess;
-    }
-    for (int i = 0; i < n_ev; ++i) cudaEventDestroy(ev[i]);
-#endif
-    double bw = -1.0;
-    if (samples != nullptr) samples->clear();
-    for (int b = 0; b < kBursts && ok; ++b) {
-        const double s = ms[b] > 0.01f ? (double) kBytes / (ms[b] * 1e-3) / 1e9 : -1.0;
-        bw = std::max(bw, s);
-        if (samples != nullptr) {
-            char buf[32];
-            std::snprintf(buf, sizeof(buf), "%s%.1f", b == 0 ? "" : " ", s);
-            *samples += buf;
-        }
-    }
-    if (!ok) (void) cudaGetLastError();
-    cudaFree(d);
-    cudaFreeHost(h);
-    if (bw > 0.0) g_last_h2d_gbps = bw;
-    return bw;
-}
-
-hero::kernels::cpu::PoolAffinity measure_pool_affinity(hero::core::ExpertSource* src, int workers, bool host_works,
-                                                         int tasks) {
-    namespace cpu = hero::kernels::cpu;
-    using Clock = std::chrono::steady_clock;
-    const cpu::ExpertLayout& lay = cpu::expert_layout();
-    const cpu::CpuTopology topo = cpu::detect_cpu_topology(true, cpu::PoolAffinity::PCores);
-    if (!topo.is_hybrid) {
-        std::fprintf(stderr, "hero generate: --pool-affinity measure: this CPU is not a hybrid one; the layout stays all\n");
-        return cpu::PoolAffinity::All;
-    }
-    constexpr int kExperts = 2, kTok = 4, kRounds = 10, kBlocks = 3;
-    const int64_t nl = lay.n_layers;
-    std::vector<const uint8_t*> blobs((size_t) nl * kExperts, nullptr);
-    bool have = src != nullptr && lay.native && (int64_t) lay.fmt.size() >= nl && nl > 0;
-    uint32_t seed = 12345u;
-    for (int64_t l = 0; have && l < nl; ++l)
-        for (int j = 0; j < kExperts; ++j) {
-            seed = seed * 1664525u + 1013904223u;
-            const uint8_t* b = src->blob(l, (int64_t) ((seed >> 8) % (uint32_t) lay.n_expert));
-            if (b == nullptr) { have = false; break; }
-            blobs[(size_t) l * kExperts + (size_t) j] = b;
-        }
-    if (!have) {
-        std::fprintf(stderr, "hero generate: --pool-affinity measure needs a native pack with its experts in RAM; "
-                             "the layout stays all\n");
-        return cpu::PoolAffinity::All;
-    }
-    std::vector<uint8_t> nact((size_t) nl * kTok * cpu::kNativeActBytes);
-    std::vector<cpu::ActQ> qact((size_t) nl * kTok);
-    std::vector<float> x((size_t) cpu::H), out((size_t) kExperts * kTok * cpu::H);
-    for (int64_t l = 0; l < nl; ++l)
-        for (int t = 0; t < kTok; ++t) {
-            for (int i = 0; i < cpu::H; ++i) x[(size_t) i] = std::sin((float) (i + 13 * t + 7 * (int) l) * 0.031f);
-            const size_t at = (size_t) l * kTok + (size_t) t;
-            if (cpu::q2_native_kernels(lay.fmt[(size_t) l].gu_type)) cpu::act_quant_any(x.data(), cpu::H, qact[at]);
-            else cpu::native_quant_act(lay.fmt[(size_t) l], x.data(), nact.data() + at * cpu::kNativeActBytes);
-        }
-    int n_workers[2] = {0, 0};
-    auto block = [&](cpu::PoolAffinity aff, int which) -> double {
-        cpu::ExpertPool pool(workers, true, host_works, aff, tasks);
-        n_workers[which] = pool.workers();
-        const int host = cpu::planned_host_core(aff);
-        cpu::ThreadAffinity prev;
-        if (host >= 0) prev = cpu::pin_current_thread(host);
-        cpu::ExpertJobMulti jobs[kExperts];
-        double ms = 0.0;
-        for (int r = -1; r < kRounds; ++r)
-            for (int64_t l = 0; l < nl; ++l) {
-                for (int j = 0; j < kExperts; ++j) {
-                    jobs[j].blob = blobs[(size_t) l * kExperts + (size_t) j];
-                    jobs[j].nt = kTok;
-                    for (int t = 0; t < kTok; ++t) {
-                        const size_t at = (size_t) l * kTok + (size_t) t;
-                        jobs[j].act[t] = &qact[at];
-                        jobs[j].nact[t] = nact.data() + at * cpu::kNativeActBytes;
-                        jobs[j].out[t] = out.data() + ((size_t) j * kTok + (size_t) t) * cpu::H;
-                    }
-                }
-                const Clock::time_point t0 = Clock::now();
-                pool.run_split_multi_native(lay.fmt[(size_t) l], jobs, kExperts);
-                const Clock::time_point t1 = Clock::now();
-                if (r >= 0) ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-                while (std::chrono::duration<double, std::micro>(Clock::now() - t1).count() < 150.0) {}
-            }
-        if (host >= 0) cpu::restore_thread_affinity(prev);
-        return ms / kRounds;
-    };
-    double all_ms[kBlocks], p_ms[kBlocks];
-    for (int b = 0; b < kBlocks; ++b) {
-        all_ms[b] = block(cpu::PoolAffinity::All, 0);
-        p_ms[b] = block(cpu::PoolAffinity::PCores, 1);
-    }
-    std::sort(all_ms, all_ms + kBlocks);
-    std::sort(p_ms, p_ms + kBlocks);
-    const double a = all_ms[kBlocks / 2], p = p_ms[kBlocks / 2];
-    const bool take_p = p <= a * 1.10;
-    std::fprintf(stderr, "hero generate: --pool-affinity measure: %d experts x %d tokens per layer over %lld layers: "
-                         "all (%d workers) %.2f ms, p-cores (%d workers) %.2f ms (medians of %d) -> %s\n",
-                 kExperts, kTok, (long long) nl, n_workers[0], a, n_workers[1], p, kBlocks, take_p ? "p-cores" : "all");
-    return take_p ? cpu::PoolAffinity::PCores : cpu::PoolAffinity::All;
-}
-
-std::thread g_warm_thr;
-struct WarmJoin { ~WarmJoin() { if (g_warm_thr.joinable()) g_warm_thr.join(); } } g_warm_join;
-
-}
-
-static double ple_direct_rows_per_s(hero::kernels::PleTable& t) {
-    const uint64_t n = t.rows();
-    if (n < 4096) return -1.0;
-    constexpr size_t kTok = 4;
-    std::vector<uint32_t> rows(kTok * 16);
-    std::vector<float> out(kTok * 2560);
-    uint64_t x = 0x9E3779B97F4A7C15ull ^ n;
-    const auto t0 = std::chrono::steady_clock::now();
-    uint64_t done = 0;
-    double el = 0;
-    for (int b = 0; b < 64; ++b) {
-        for (auto& r : rows) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; r = (uint32_t) (x % n); }
-        std::string e;
-        if (!t.gather_batch(rows.data(), kTok, out.data(), e)) return -1.0;
-        done += rows.size();
-        el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        if (el > 0.6) break;
-    }
-    return el > 0 ? (double) done / el : -1.0;
-}
-
-#if defined(HERO_USE_HIP) && !defined(HERO_HIP_GFX906)
-
-static void prime_hw_queues() {
-    const char* env = std::getenv("HERO_HIP_QUEUE_PRIME");
-    if (env != nullptr && std::strcmp(env, "0") == 0) return;
-    const char* pv = std::getenv("HERO_PRIMARY_DEVICE");
-    const int dev = pv != nullptr && std::atoi(pv) > 0 ? std::atoi(pv) : 0;
-    int n_dev = 0;
-    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || dev >= n_dev) { (void) cudaGetLastError(); return; }
-    const char* spec = env != nullptr && env[0] != 0 ? env : nullptr;
-    if (spec == nullptr) {
-#if defined(_WIN32)
-        return;
-#else
-        cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || !hero::kernels::gfx_arch_is_gfx12(prop.gcnArchName)) {
-            (void) cudaGetLastError();
-            return;
-        }
-
-        const char* cap = std::getenv("GPU_MAX_HW_QUEUES");
-        if (cap != nullptr && std::atoi(cap) >= 1 && std::atoi(cap) <= 2) {
-            std::fprintf(stderr, "hero generate: GPU queues not primed: GPU_MAX_HW_QUEUES=%s leaves none for the draft stream "
-                                 "(HERO_HIP_QUEUE_PRIME=nn primes them anyway)\n", cap);
-            return;
-        }
-        spec = "nn";
-#endif
-    }
-    if (dev != 0 && cudaSetDevice(dev) != cudaSuccess) { (void) cudaGetLastError(); return; }
-    void* buf = nullptr;
-    if (cudaMalloc(&buf, 256) != cudaSuccess) { (void) cudaGetLastError(); return; }
-    int lo = 0, hi = 0;
-    const bool have_prio = hipDeviceGetStreamPriorityRange(&lo, &hi) == hipSuccess;
-    std::vector<cudaStream_t> ss;
-    for (const char* c = spec; *c != 0; ++c) {
-        cudaStream_t s = nullptr;
-        const bool ok = (*c == 'h' && have_prio) ? hipStreamCreateWithPriority(&s, hipStreamNonBlocking, hi) == hipSuccess
-                                                 : cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) == cudaSuccess;
-        if (!ok) continue;
-        cudaMemsetAsync(buf, 0, 256, s);
-        cudaStreamSynchronize(s);
-        ss.push_back(s);
-    }
-    for (cudaStream_t s : ss) cudaStreamDestroy(s);
-    cudaFree(buf);
-    (void) cudaGetLastError();
-    std::fprintf(stderr, "hero generate: opened %zu GPU queues in a fixed order (HERO_HIP_QUEUE_PRIME=0 turns it off)\n", ss.size());
-}
-#endif
-
-static bool gated_proposal_usable(bool serial_single_device, int lookup_chain, int adapt_swaps, bool pcie_share, bool own_window_rule,
-                                  int window, double min_p) {
-    const char* why = nullptr;
-#if defined(HERO_GPU_METAL)
-    why = "the Metal engine has no gated verifier";
-#endif
-    if (why == nullptr && !serial_single_device) why = "it needs serial decode on one device";
-    if (why == nullptr && (lookup_chain != 0 || adapt_swaps != 0 || pcie_share))
-        why = "it needs --lookup-chain 0, --adapt-swaps 0 and --pcie-frac 0";
-    if (why == nullptr && own_window_rule) why = "HERO_SPEC_COST, HERO_SPEC_T_CYCLE, DFlash2 and --spec-corrupt change the window by their own rule";
-    if (why == nullptr && window > hero::core::gated::kRows) why = "the window is wider than 8 rows";
-    if (why == nullptr && (!std::isfinite(min_p) || min_p < 0.0)) why = "--spec-min-p must be a finite number >= 0";
-    if (why == nullptr) return true;
-    static bool warned = false;
-    if (!warned) {
-        warned = true;
-        std::fprintf(stderr, "hero: HERO_SPEC_PROB=1 keeps the older acceptance rule in this run (%s). That rule's output "
-                             "distribution is off when the confidence gate fails; HERO_SPEC_PROB_GATE=top is exact here.\n", why);
-    }
-    return false;
-}
-
-class GatedDraftLimit {
-public:
-    GatedDraftLimit(hero::core::MtpDrafter& mtp, bool active, int configured_mtp,
-                    int64_t next_target_pos, int64_t context_end)
-        : mtp_(mtp), active_(active), configured_(configured_mtp - 1) {
-        if (active_) {
-            const int64_t room = std::max<int64_t>(0, context_end - next_target_pos);
-            mtp_.set_max_drafts((int) std::min<int64_t>(configured_, std::max<int64_t>(0, room - 1)));
-        }
-    }
-    ~GatedDraftLimit() { if (active_) mtp_.set_max_drafts(configured_); }
-    GatedDraftLimit(const GatedDraftLimit&) = delete;
-    GatedDraftLimit& operator=(const GatedDraftLimit&) = delete;
-private:
-    hero::core::MtpDrafter& mtp_;
-    bool active_;
-    int configured_;
-};
-
-static bool prepare_gated_window(hero::core::gated::Packet& packet,
-                                 const hero::core::MtpDrafter::DraftResult& generation,
-                                 hero::spec::SuffixDrafter& suffix, const hero::spec::DraftPolicy& policy,
-                                 bool suffix_enabled, bool initial, int room, int configured_mtp,
-                                 int vocab, float threshold, const int32_t* q, const int32_t* drafts,
-                                 const float* scores, int32_t* suffix_tokens, int& match, std::string& err) {
-    if (room < 1 || generation.budget < 0 || generation.generated < 0 ||
-        generation.generated > generation.budget || generation.budget >= room) {
-        err = "gated proposal: invalid context room or producer result";
-        return false;
-    }
-    hero::core::gated::RootChoice root;
-    match = 0;
-    if (suffix_enabled && !initial && room > 1) {
-        const int k = suffix.propose(room - 1, suffix_tokens);
-        match = suffix.last_match();
-        if (k > 0) {
-
-            const auto pick = policy.choose(std::min(configured_mtp, room), k, match);
-            root.eligible = pick.lookup;
-            root.rescue_id = suffix_tokens[0];
-            root.window = pick.t;
-        }
-    }
-    if (!hero::core::gated::make_packet(packet, q, drafts, scores, generation.generated, generation.budget,
-                                         room, vocab, threshold, initial, root)) {
-        err = std::string("gated proposal: ") + packet.error;
-        return false;
-    }
-    return true;
+static int64_t prefill_lend_percent() {
+    const char* v = std::getenv("HERO_PREFILL_LEND_PCT");
+    return v ? (int64_t) std::atoi(v)
+             : (int64_t) (hero::prefill::Prefill::pinned_share() >= 0.9 ? 90 : 85);
 }
 
 int main(int argc, char** argv) {
 
-    std::setvbuf(stdout, nullptr, _IONBF, 0);
-#if defined(HERO_USE_HIP) && defined(_WIN32)
-    {
-
-        wchar_t exe[MAX_PATH * 2] = {};
-        const DWORD n = GetModuleFileNameW(nullptr, exe, (DWORD) (sizeof(exe) / sizeof(exe[0])));
-        if (n > 0 && n < sizeof(exe) / sizeof(exe[0])) {
-            std::wstring dir(exe, n);
-            const size_t cut = dir.find_last_of(L"\\/");
-            if (cut != std::wstring::npos) {
-                dir.resize(cut);
-                dir += L"\\rocm\\bin";
-                if (GetFileAttributesW(dir.c_str()) != INVALID_FILE_ATTRIBUTES) SetDllDirectoryW(dir.c_str());
-            }
-        }
-    }
-#endif
-
-    for (int i = 1; i < argc && i < 3; ++i) {
-        if (std::strcmp(argv[i], "--version") == 0 || std::strcmp(argv[i], "-V") == 0) {
-            std::printf("hero %s\n", HERO_VERSION);
-            return 0;
-        }
-
-        if (std::strcmp(argv[i], "--families") == 0) {
-            std::printf("qwen4exp\n");
-            return 0;
-        }
-    }
-#if (defined(HERO_USE_HIP) || defined(HERO_HIP_GFX906)) && !defined(_WIN32)
-
-    if (std::getenv("HERO_ARENA_MMAP") && std::getenv("HERO_ARENA_MMAP")[0] == '1')
-        setenv("GPU_PINNED_MIN_XFER_SIZE", "1000000", 0);
-#endif
-
-    if (std::getenv("CUDA_MODULE_LOADING") == nullptr) {
-#if defined(_WIN32)
-        _putenv_s("CUDA_MODULE_LOADING", "EAGER");
-#else
-        setenv("CUDA_MODULE_LOADING", "EAGER", 0);
-#endif
-    }
-    if (launch_blocking())
-        std::fprintf(stderr, "warning: CUDA_LAUNCH_BLOCKING=1: the verify windows cannot run with blocking launches, so "
-                             "the first one after a prompt hangs until the watchdog ends the engine (#1341). Unset it; "
-                             "HERO_PF_STEP_SYNC=1 narrows down a failing prompt step without it\n");
-
-    for (int i = 1; i + 1 < argc; ++i) {
-        if (std::string(argv[i]) != "--gpu") continue;
-
-        const char* envname = "CUDA_VISIBLE_DEVICES";
-#if defined(HERO_USE_HIP) || defined(HERO_HIP_GFX906)
-        envname = "HIP_VISIBLE_DEVICES";
-#endif
-        const char* prev = std::getenv(envname);
-        if (prev && prev[0] && std::string(prev) != argv[i + 1])
-            std::fprintf(stderr, "warning: --gpu %s overrides %s=%s from the environment\n", argv[i + 1], envname, prev);
-#if defined(_WIN32)
-        _putenv_s("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
-        _putenv_s(envname, argv[i + 1]);
-#else
-        setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 1);
-        setenv(envname, argv[i + 1], 1);
-#endif
-        break;
-    }
-#if defined(HERO_USE_HIP) && !defined(HERO_HIP_GFX906)
-    prime_hw_queues();
-#endif
+    if (!hero::program::configure_process(argc, argv)) return 0;
+    double last_h2d_gbps = -1.0;
+    const auto probe_pcie_h2d_gbps = [&](std::string* samples) {
+        const double bw = hero::program::measure_h2d(samples);
+        if (bw > 0.0) last_h2d_gbps = bw;
+        return bw;
+    };
     Options o;
     const auto parse_status = hero::program::parse_options(argc, argv, o);
     if (parse_status == hero::program::ParseStatus::Help) return 0;
     if (parse_status == hero::program::ParseStatus::Error) return 2;
-#if defined(HERO_USE_HIP)
-    {
-
-        cudaDeviceProp ad{};
-        if (cudaGetDeviceProperties(&ad, 0) == cudaSuccess) {
-
-            bool all_igpu = ad.integrated != 0;
-            int ndev = 0;
-            if (all_igpu && cudaGetDeviceCount(&ndev) == cudaSuccess) {
-                for (int d = 1; d < ndev && d < 64; ++d) {
-                    cudaDeviceProp od{};
-                    if (cudaGetDeviceProperties(&od, d) != cudaSuccess || od.integrated == 0 ||
-                        std::strncmp(od.gcnArchName, ad.gcnArchName, 7) != 0) { all_igpu = false; (void) cudaGetLastError(); break; }
-                }
-            }
-            hero::core::apply_arch_defaults(ad.gcnArchName, all_igpu);
-#if defined(_WIN32)
-            const bool win_host = true;
-#else
-            const bool win_host = false;
-#endif
-
-            if (hero::core::igpu_uma_arena_default(ad.gcnArchName, all_igpu, win_host))
-                hero::core::arena_uma_no_register_flag().store(true);
-
-            if (win_host && all_igpu && o.prefill_auto_bare && o.prefill_auto_cap > 0 && std::strncmp(ad.gcnArchName, "gfx1151", 7) == 0) {
-                const char* c1 = std::getenv("HERO_GFX1151_CHUNK");
-                const char* d1 = std::getenv("HERO_GFX1151_DEFAULTS");
-                if (!(c1 != nullptr && c1[0] == '0') && !(d1 != nullptr && d1[0] == '0')) {
-                    o.prefill_auto_cap = 0;
-                    o.prefill_chunk = std::max<int64_t>(o.prefill_chunk, 8192);
-                }
-            }
-        } else (void) cudaGetLastError();
-    }
-#endif
-#if !defined(HERO_USE_HIP) && !defined(HERO_GPU_METAL)
-    {
-
-        int nd = 0;
-        if (cudaGetDeviceCount(&nd) == cudaSuccess && nd > 0) {
-            int m0 = 0, n0 = 0;
-            bool same = cudaDeviceGetAttribute(&m0, cudaDevAttrComputeCapabilityMajor, 0) == cudaSuccess &&
-                        cudaDeviceGetAttribute(&n0, cudaDevAttrComputeCapabilityMinor, 0) == cudaSuccess;
-            for (int d = 1; same && d < nd; ++d) {
-                int m = 0, n = 0;
-                same = cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
-                       cudaDeviceGetAttribute(&n, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess && m == m0 && n == n0;
-            }
-            if (same) { hero::core::apply_nv_defaults(m0, n0); hero::core::apply_spec_adapt_default(m0, n0); }
-        }
-        (void) cudaGetLastError();
-    }
-#endif
-#if defined(HERO_USE_HIP) && !defined(_WIN32)
-    if (o.prefill_auto_bare && o.prefill_auto_cap == 0) {
-
-        const char* c0 = std::getenv("HERO_GFX12_CHUNK");
-        const char* d0 = std::getenv("HERO_GFX12_DEFAULTS");
-        cudaDeviceProp cp{};
-        if (!(c0 != nullptr && c0[0] == '0') && !(d0 != nullptr && d0[0] == '0') &&
-            cudaGetDeviceProperties(&cp, 0) == cudaSuccess && hero::kernels::gfx_arch_is_gfx12(cp.gcnArchName)) {
-            o.prefill_auto_max = 16384;
-            o.prefill_chunk = 16384;
-            o.prefill_gfx12_16k = true;
-            std::fprintf(stderr, "hero generate: gfx12: --prefill auto may take chunks up to 16384 (HERO_GFX12_CHUNK=0 keeps 8192)\n");
-        }
-        (void) cudaGetLastError();
-    }
-#endif
-#if defined(HERO_HIP_GFX906)
-    {
-
-        int n_dev = 0;
-        if (cudaGetDeviceCount(&n_dev) == cudaSuccess) {
-            for (int d = 0; d < n_dev; ++d) {
-                cudaDeviceProp wp{};
-                if (cudaGetDeviceProperties(&wp, d) == cudaSuccess && wp.warpSize != 64) {
-                    std::fprintf(stderr, "hero generate: this engine was built for gfx906 (wave64, HERO_HIP_GFX906), but GPU %d "
-                                         "(%s) has %d-lane waves: use the ready-made engine for that card, or hide it "
-                                         "(HIP_VISIBLE_DEVICES)\n", d, wp.name, wp.warpSize);
-                    return 2;
-                }
-            }
-        } else (void) cudaGetLastError();
-    }
-#endif
-    hero::core::set_coupled_draft(o.coupled_draft);
-    {
-        std::string hc = o.host_core;
-        if (hc.empty())
-            if (const char* e = std::getenv("HERO_HOST_CORE")) hc = e;
-        if (hc == "last") hero::kernels::cpu::set_host_core(hero::kernels::cpu::HostCore::Last);
-        if (hc == "sibling") hero::kernels::cpu::set_host_core(hero::kernels::cpu::HostCore::Sibling);
-    }
-    {
-
-        std::string pc = o.pool_cores;
-        if (pc.empty())
-            if (const char* e = std::getenv("HERO_POOL_CORES")) pc = e;
-        if (!pc.empty()) {
-            std::vector<int> cpus;
-            std::string perr;
-            if (hero::kernels::cpu::parse_pool_cores(pc, cpus, perr)) hero::kernels::cpu::set_pool_cores(cpus);
-            else std::fprintf(stderr, "hero generate: --pool-cores: %s; the pool uses its default placement\n", perr.c_str());
-        }
-    }
-    {
-
-        std::string ac = o.aux_cpus;
-        if (ac.empty())
-            if (const char* e = std::getenv("HERO_AUX_CPUS")) ac = e;
-        std::string aerr;
-        if (!hero::aux_cpus::configure(ac, aerr)) {
-            std::fprintf(stderr, "hero generate: HERO_AUX_CPUS: %s\n", aerr.c_str());
-            return 2;
-        }
-    }
-    hero::core::set_peer_portable(o.peer_device >= 1);
-    {
-        int64_t mib = o.memory_limit_mib;
-        if (mib < 0) {
-            const char* env = std::getenv("HERO_MEMORY_LIMIT_MIB");
-            if (env != nullptr && env[0] != '\0') {
-                const size_t len = std::strlen(env);
-                const auto parsed = std::from_chars(env, env + len, mib);
-                if (parsed.ec != std::errc{} || parsed.ptr != env + len || mib < 0 || mib > INT64_MAX / (1024 * 1024)) {
-                    std::fprintf(stderr, "HERO_MEMORY_LIMIT_MIB needs a nonnegative integer within range (got \"%s\")\n", env);
-                    return 2;
-                }
-            } else mib = 0;
-        }
-        hero::core::set_memory_limit_bytes((uint64_t) mib << 20);
-        if (o.serve || mib > 0) {
-            constexpr double GiB = 1073741824.0;
-            const auto mem = hero::core::sample_host_memory();
-            if (!mem) {
-                std::fprintf(stderr, "hero generate: memory guard: the available RAM cannot be read; parking and session "
-                                     "save/restore are refused\n");
-            } else {
-                std::fprintf(stderr, "hero generate: memory guard: limit %.1f GiB (source: %s), current %.1f GiB, "
-                                     "reclaimable cache credited %.1f GiB; available %.1f GiB (MemAvailable %.1f GiB%s), "
-                                     "floor %lld MiB\n",
-                             (double) mem->limit / GiB, hero::core::memory_source_name(mem->source),
-                             (double) mem->current / GiB, (double) mem->credit / GiB, (double) mem->available / GiB,
-                             (double) mem->mem_available / GiB,
-                             mib > 0 ? (", --memory-limit-mib " + std::to_string((long long) mib)).c_str() : "",
-                             (long long) o.conversation_cache_min_free_mib);
-            }
-        }
-    }
-    if (o.serve && o.conversation_cache_mib > 0 && (o.prompt_cache == 0 || o.conversation_cache_slots == 0))
-        std::fprintf(stderr, "hero serve: warning: conversation caching is disabled by %s\n",
-                     o.prompt_cache == 0 ? "--prompt-cache 0" : "--conversation-cache-slots 0");
-
-    const int primary_device = [] {
-        const char* v = std::getenv("HERO_PRIMARY_DEVICE");
-        const int n = v != nullptr ? std::atoi(v) : 0;
-        return n > 0 ? n : 0;
-    }();
-    hero::core::set_primary_device(primary_device);
-
+    if (const int code = hero::program::configure_runtime(o)) return code;
     const bool pcie_given = o.pcie_frac >= 0.0;
     hero::core::TimelineDispatch timeline;
     const char* profile_text = std::getenv("FULCRUM_PROFILE");
     const char* trace_path = std::getenv("FULCRUM_TRACE");
-    if (!profile_text && (trace_path || std::getenv("FULCRUM_SLOTS") || std::getenv("FULCRUM_STAGE") || std::getenv("FULCRUM_CACHE"))) {
-        std::fprintf(stderr, "hero: FULCRUM_TRACE, FULCRUM_SLOTS, FULCRUM_CACHE and FULCRUM_STAGE require FULCRUM_PROFILE\n");
-        return 2;
-    }
-    if (profile_text) {
-        if (const char* error = timeline.configure(profile_text)) {
-            std::fprintf(stderr, "hero: %s\n", error);
-            return 2;
-        }
-        auto enabled = [](const char* key) {
-            const char* value = std::getenv(key);
-            return value && std::atof(value) != 0;
-        };
-        const char* hero = std::getenv("HERO");
-        if ((hero && std::strcmp(hero, "0") == 0) || pcie_given ||
-            (o.pcie_mode != "auto" && o.pcie_mode != "dma") || enabled("HERO_PCIE_MIN1") ||
-            enabled("HERO_PCIE_BALANCE") || enabled("HERO_CONTENTION") || enabled("HERO_ROUTE_TAIL_SKIP") ||
-            enabled("HERO_ROUTE_RESIDENT") || enabled("HERO_FS_SLOTS") || enabled("HERO_VERIFY_DEVICE_PLAN")) {
-            std::fprintf(stderr, "hero: FULCRUM_PROFILE requires DMA with no PCIe, routing or scheduler overrides\n");
-            return 2;
-        }
-        if (timeline.lfu) {
-            const char* cycle = std::getenv("HERO_SPEC_T_CYCLE");
-            if (o.serve || o.resident_cpu_experts || !o.shared_expert_arena.empty() || !o.mtp.empty() ||
-                (cycle && std::strcmp(cycle, "1") != 0) || enabled("HERO_ADAPT_CHECKRES")) {
-                std::fprintf(stderr, "hero: LFU requires single-request, single-token decode with mapped experts. "
-                                     "Use FULCRUM_CACHE=ranked for other modes.\n");
-                return 2;
-            }
-            o.mmap_experts = true;
-            o.adapt_swaps = 0;
-            o.suffix_draft = 0;
-            o.lookup_chain = 0;
-            if (o.spec == 0) o.spec = 2;
-        }
-        if (o.batch || !o.layer_split.empty() || o.peer_device >= 0 || o.remote_expert_opt ||
-            std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n != 0; }) ||
-            o.spec < 2 || o.spec_split || o.no_pool || o.no_capture || o.no_token_graph || o.graph_only ||
-            o.gpu_only_full || o.expert_profile.empty() || o.expert_cache == 0) {
-            std::fprintf(stderr, "hero: FULCRUM_PROFILE requires one GPU, an expert profile and cache, "
-                                 "and host-planned --spec >= 2 without --batch or --spec-split\n");
-            return 2;
-        }
-        o.pcie_mode = "dma";
-        o.pcie_frac = 0.0;
-    }
-    std::vector<int64_t> split_at;
-    std::vector<int> split_devs;
-    bool split_auto = false, split_same = false;
-    if (!o.layer_split.empty()) {
-        int n_dev = 1;
-        if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1) n_dev = 1;
-        cudaGetLastError();
-        auto ints = [](const std::string& str, auto& out) -> bool {
-            using V = typename std::decay_t<decltype(out)>::value_type;
-            size_t a = 0;
-            while (a < str.size()) {
-                size_t b = str.find(',', a);
-                if (b == std::string::npos) b = str.size();
-                const std::string t = str.substr(a, b - a);
-                if (t.empty() || t.find_first_not_of("0123456789") != std::string::npos) return false;
-                out.push_back((V) std::atoll(t.c_str()));
-                a = b + 1;
-            }
-            return !out.empty();
-        };
-        split_auto = o.layer_split == "auto";
-        bool ok = o.serve && (split_auto || ints(o.layer_split, split_at));
-        if (ok && !o.split_device.empty()) ok = ints(o.split_device, split_devs);
-        else if (ok)
-            for (int d = 1; d < n_dev && (split_auto || split_devs.size() < split_at.size()); ++d) split_devs.push_back(d);
-        if (ok && !split_auto && split_devs.empty() && split_at.size() == 1) split_devs.push_back(0);
-        split_same = ok && split_devs.size() == 1 && split_devs[0] == 0 && !split_auto;
-        if (split_same && o.conversation_cache_mib > 0 && o.conversation_cache_slots > 0 && o.prompt_cache > 0) {
-            std::fprintf(stderr, "hero serve: conversation parking does not support a layer split on one GPU "
-                                 "(--split-device 0); disable parking with --conversation-cache-mib 0\n");
-            return 2;
-        }
-        if (ok && split_auto && split_devs.empty()) {
-            std::fprintf(stderr, "hero generate: --layer-split auto: one GPU visible, so no split\n");
-            o.layer_split.clear();
-            split_auto = false;
-        } else if (ok) {
-            ok = (split_auto || split_at.size() == split_devs.size()) && split_devs.size() < (size_t) SplitDrive::kMax;
-            for (size_t i = 0; ok && i < split_at.size(); ++i) ok = split_at[i] >= 2 && (i == 0 || split_at[i] > split_at[i - 1]);
-            for (size_t i = 0; ok && !split_same && i < split_devs.size(); ++i) {
-                ok = split_devs[i] > 0 && split_devs[i] < n_dev;
-                for (size_t j = 0; ok && j < i; ++j) ok = split_devs[i] != split_devs[j];
-            }
-        }
-        if (!ok) {
-            std::fprintf(stderr, "hero generate: --layer-split K[,K2..]|auto needs --serve, rising K from 2, and one "
-                                 "distinct GPU per K in --split-device (1..%d; or 0 with one K: the same GPU). K is the "
-                                 "FIRST LAYER of each later GPU, not a count of layers per card: \"24,36,42\" for 4 "
-                                 "GPUs, not \"24,12,6,6\" (got \"%s\")\n", n_dev - 1, o.layer_split.c_str());
-            return 2;
-        }
-    }
-    bool multi_gpu = !split_devs.empty() && !split_same;
+    if (const int code = hero::program::configure_timeline(o, timeline, profile_text, trace_path)) return code;
 
-    if (primary_device != 0 && !o.layer_split.empty()) {
-        std::fprintf(stderr, "hero generate: HERO_PRIMARY_DEVICE %d is not supported with a layer split yet\n",
-                     primary_device);
-        return 2;
-    }
-    bool split_own_auto = false;
-    if (o.mmap_experts && !o.shared_expert_arena.empty()) {
-        std::fprintf(stderr, "hero generate: --shared-expert-arena backs the resident arena and cannot be used with --mmap-experts\n");
-        return 2;
-    }
-    if (o.resident_cpu_experts && (!o.mmap_experts || o.expert_profile.empty())) {
-        std::fprintf(stderr, "hero generate: --resident-cpu-experts requires --mmap-experts and a static --expert-profile\n");
-        return 2;
-    }
+    hero::program::DevicePlan devices;
+    if (const int code = hero::program::configure_devices(o, devices)) return code;
+    auto& split_at = devices.cuts;
+    const auto& split_devs = devices.devices;
+    const auto& split_auto = devices.automatic;
+    const bool split_same = devices.same_device();
+    const bool split_own_auto = devices.own_buffers;
+    const int primary_device = devices.primary;
+    const auto& remote_dev = devices.remote;
     const bool remote_caches = o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 ||
                                o.expert_cache_remote[2] > 0;
 
-    int remote_dev[3] = {1, 2, 3};
-    if (primary_device != 0) {
-
-        int n_vis = 1;
-        if (cudaGetDeviceCount(&n_vis) != cudaSuccess || n_vis < 1) n_vis = 1;
-        cudaGetLastError();
-        int k = 0;
-        for (int d = 0; d < n_vis && k < 3; ++d)
-            if (d != primary_device) remote_dev[k++] = d;
-        for (; k < 3; ++k) remote_dev[k] = -1;
-    }
-    if (multi_gpu) {
-        if (o.expert_profile.empty()) {
-            std::fprintf(stderr, "hero generate: a layer split across GPUs needs --expert-profile\n");
-            return 2;
-        }
-
-        const char* own_env = std::getenv("HERO_SPLIT_OWN");
-        if (!o.no_prefill_borrow && !o.split_skip_if_fits && own_env != nullptr && own_env[0] != '0') {
-            const char* v = std::string(own_env) == "auto" ? nullptr : own_env;
-            bool own = v ? v[0] == '1' : true;
-
-            const int64_t own_chunk = o.prefill_auto || o.prefill_chunk <= 0 ? 2048 : o.prefill_chunk;
-            const int64_t reserve_mib = 160 + (own_chunk * 680) / 1024 + 96 * 4;
-            std::string why;
-            if (!v) {
-                std::vector<int> devs = {0};
-                for (const int d : split_devs) devs.push_back(d);
-                for (const int d : devs) {
-                    cudaDeviceProp prop{};
-                    if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) { cudaGetLastError(); own = false; break; }
-                    const int64_t total_mib = (int64_t) (prop.totalGlobalMem >> 20);
-                    if (reserve_mib * 100 > 12 * total_mib) {
-                        own = false;
-                        why = "CUDA" + std::to_string(d) + " has " + std::to_string(total_mib) + " MiB";
-                        break;
-                    }
-                }
-            }
-            if (own) {
-                o.no_prefill_borrow = true;
-                split_own_auto = true;
-                std::fprintf(stderr, "hero generate: layer split: every stage keeps its own prompt buffers (~%lld MiB "
-                                     "each, %lld-token chunks)%s\n", (long long) reserve_mib, (long long) own_chunk,
-                             v ? " (HERO_SPLIT_OWN=1)" : "");
-            } else if (!why.empty()) {
-                std::fprintf(stderr, "hero generate: layer split: the prompt paths borrow from the caches (%s)\n",
-                             why.c_str());
-            }
-        }
-        int n_vis = 1;
-        if (cudaGetDeviceCount(&n_vis) != cudaSuccess || n_vis < 1) n_vis = 1;
-        cudaGetLastError();
-        int next_free = 1;
-        for (int r = 0; r < 3; ++r) {
-            if (o.expert_cache_remote[(size_t) r] <= 0) continue;
-            while (next_free < n_vis &&
-                   std::find(split_devs.begin(), split_devs.end(), next_free) != split_devs.end()) ++next_free;
-            if (next_free >= n_vis) {
-                std::fprintf(stderr, "hero generate: --expert-cache-remote with a layer split needs a GPU that runs no "
-                                     "stage (%d visible, %zu used by the split)\n", n_vis, split_devs.size() + 1);
-                return 2;
-            }
-            remote_dev[r] = next_free++;
-        }
-        std::string devs;
-        for (const int d : split_devs) devs += (devs.empty() ? "" : ",") + std::to_string(d);
-        std::fprintf(stderr, "hero generate: layer split across %zu GPUs: CUDA0, then CUDA%s (split %s)\n",
-                     split_devs.size() + 1, devs.c_str(), o.layer_split.c_str());
-    }
-#if defined(HERO_USE_HIP)
-    {
-
-        std::vector<int> used{primary_device};
-        if (multi_gpu) used.insert(used.end(), split_devs.begin(), split_devs.end());
-        for (int r = 0; r < 3; ++r)
-            if (o.expert_cache_remote[(size_t) r] > 0) used.push_back(remote_dev[r]);
-        for (const int d : used) {
-            if (const std::string why = hero::core::gpu_arch_problem(d); !why.empty()) {
-                std::fprintf(stderr, "hero generate: %s\n", why.c_str());
-                return 1;
-            }
-        }
-    }
-#endif
-    if (o.prefill_auto && (o.no_prefill_borrow || o.expert_profile.empty())) {
-        o.prefill_auto = false;
-        o.prefill_chunk = 2048;
-    }
-    if (o.tokens.empty() && o.serve) {
-        o.tokens = {248045};
-        o.max_new = 1;
-        o.stop_eos = true;
-    }
-    if (o.tokens.empty()) {
-        std::fprintf(stderr, "hero generate: supply --tokens or --tokens-file with token IDs from the model tokenizer\n");
-        usage();
-        return 2;
-    }
-
-    if ((o.ple_io != "direct" && o.ple_io != "mmap" && o.ple_io != "ram") || o.ple_row_cache < 0 || o.ple_inflight < 1 ||
-        o.ple_inflight > 1024 || !(o.ple_delay_us >= 0)) {
-        std::fprintf(stderr, "hero generate: invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us\n");
-        return 2;
-    }
-    if (o.kv == "q4") o.kv = "q4_0";
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
-        std::fprintf(stderr, "hero generate: --kv must be fp16, int8, q4_0 or k8v4\n");
-        return 2;
-    }
-    hero::core::qsa_set_kv_int8(o.kv == "int8");
-    hero::core::qsa_set_kv_q4(o.kv == "q4_0");
-
-    const char* kv_rot = std::getenv("HERO_KV_ROT");
-    hero::core::qsa_set_kv_int8_rotate(kv_rot != nullptr && kv_rot[0] == '1');
-    if (kv_rot != nullptr && kv_rot[0] == '1' && o.kv == "int8")
-        std::fprintf(stderr, "hero generate: HERO_KV_ROT=1: INT8 K/V through the Hadamard rotation (opt-in)\n");
-    hero::core::qsa_set_kv_hybrid(o.kv == "k8v4");
-    if (o.kv_resident < 0) {
-        std::fprintf(stderr, "hero generate: --kv-resident must be >= 0\n");
-        return 2;
-    }
-    hero::core::qsa_set_kv_resident(o.kv_resident);
-
-    if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
-        o.mtp_max_t = o.spec;
-        o.spec = std::min(o.spec + 2, 8);
-    }
-
-    if (o.lookup_chain > 0 && o.spec >= 2) {
-        if (o.mtp_max_t == 0) o.mtp_max_t = o.spec;
-        const int chain_base = o.spec;
-        o.spec = std::max(chain_base, std::min(std::max(chain_base, o.mtp_max_t) + o.lookup_chain, 8));
-    }
-
-    if (!o.adapt_every_given && o.spec >= 2 && o.adapt_every > 0) {
-        const char* e = std::getenv("HERO_SPEC_ADAPT_EVERY");
-        const char* w = std::getenv("HERO_SPEC_ADAPT_WARM");
-        const int n = e ? std::atoi(e) : 0;
-        const long long wr = w ? std::atoll(w) : 0;
-        if (n > 0 && n < o.adapt_every && wr > 0) { o.adapt_warm_every = n; o.adapt_warm_rounds = wr; }
-    }
-    hero::core::layer_set_shared_early(!o.shared_late);
-    if (!o.native_preset.empty()) {
-        try {
-
-            o.native_shards = hero::gguf_split_paths(o.native_preset);
-
-            if (o.ple_gguf.empty() && !o.no_ple) {
-                const hero::GgufModel model(o.native_shards);
-                size_t at = 0;
-                if (model.find("per_layer_token_embd.weight", &at) != nullptr) o.ple_gguf = o.native_shards[at];
-            }
-        } catch (const std::exception& e) {
-            std::fprintf(stderr, "hero generate: --native %s: %s\n", o.native_preset.c_str(), e.what());
-            return 2;
-        }
-        if (o.no_ple || o.ple_gguf.empty()) {
-            std::fprintf(stderr, "hero generate: --native requires --ple-gguf (the PLE key is native too), and no "
-                                 "shard of the model holds per_layer_token_embd.weight\n");
-            return 2;
-        }
-        o.stream_token = true;
-        o.gr_native_mmvf = true;
-        o.native_bf16 = o.native_bf16_extra = true;
-        o.native_ple_key = o.native_moe_combine = o.native_gdn = o.native_router = true;
-        o.native_qsa = o.native_qsa_indexer = o.native_rope = o.native_ple_postops = true;
-        if (o.native_head_gguf.empty()) o.native_head_gguf = o.native_preset;
-        if (o.native_dense_gguf.empty()) {
-
-            o.native_dense_gguf = o.native_shards;
-
-            bool ple_only = false;
-            try {
-                hero::GgufFile pg(o.ple_gguf);
-                if (const hero::MetaValue* v = pg.get("general.architecture")) ple_only = v->s == "hero-ple";
-            } catch (const std::exception&) {}
-            if (!ple_only &&
-                std::find(o.native_dense_gguf.begin(), o.native_dense_gguf.end(), o.ple_gguf) == o.native_dense_gguf.end())
-                o.native_dense_gguf.push_back(o.ple_gguf);
-        }
-
-    }
-    if (o.logits_stride > 1 && (o.max_new != 1 || o.dump_logits.empty())) {
-        std::fprintf(stderr, "hero generate: --logits-stride > 1 requires --max-new 1 and --dump-logits\n");
-        return 2;
-    }
-    if (o.no_ple && !o.ple_gguf.empty()) {
-        std::fprintf(stderr, "hero generate: --no-ple and --ple-gguf are mutually exclusive\n");
-        return 2;
-    }
-    if (o.native_ple_postops && o.no_ple) {
-        std::fprintf(stderr, "hero generate: --native-ple-postops requires PLE enabled\n");
-        return 2;
-    }
-    if (!o.no_ple && o.ple_gguf.empty()) {
-        std::fprintf(stderr, "hero generate: --ple-gguf is required; --no-ple explicitly enables a diagnostic ablation\n");
-        return 2;
-    }
-
-    if (o.max_context > 2147483647LL - 8) {
-        std::fprintf(stderr, "hero generate: --max-context must be below 2^31\n");
-        return 2;
-    }
-    if (profile_text && o.prefill_until > 0 && o.prefill_until < int64_t(o.tokens.size()) - 1) {
-        std::fprintf(stderr, "hero: FULCRUM_PROFILE requires prefill through the penultimate prompt token\n");
-        return 2;
-    }
-    if (o.max_new <= 0 || o.max_context <= 0 || o.max_new > o.max_context ||
-        o.tokens.size() > (size_t) (o.max_context - o.max_new)) {
-        std::fprintf(stderr, "hero generate: positive --max-new and --max-context must fit the prompt and generation\n");
-        return 2;
-    }
-
-    hero::kernels::RopeScaling rope_cfg;
-    {
-        using RST = hero::kernels::RopeScalingType;
-
-        if (o.rope_scaling == "none") rope_cfg.type = RST::None;
-        else if (o.rope_scaling == "linear") rope_cfg.type = RST::Linear;
-        else if (o.rope_scaling == "yarn") rope_cfg.type = RST::YaRN;
-        else if (!o.rope_scaling.empty()) {
-            std::fprintf(stderr, "hero generate: --rope-scaling must be none, linear or yarn (got '%s')\n",
-                         o.rope_scaling.c_str());
-            return 2;
-        }
-
-        for (const double v : {o.rope_scale, o.rope_freq_base, o.rope_freq_scale, o.yarn_orig_ctx, o.yarn_ext_factor,
-                               o.yarn_attn_factor, o.yarn_beta_fast, o.yarn_beta_slow})
-            if (!std::isfinite(v)) {
-                std::fprintf(stderr, "hero generate: a rope scaling knob is not a finite number (%g)\n", v);
-                return 2;
-            }
-
-        if (o.rope_scale != 0 && o.rope_scale < 1.0) {
-            std::fprintf(stderr, "hero generate: --rope-scale %g must be >= 1 (it extends the context, not shrinks it)\n",
-                         o.rope_scale);
-            return 2;
-        }
-        if (o.rope_freq_base != 0 && o.rope_freq_base <= 1.0) {
-            std::fprintf(stderr, "hero generate: --rope-freq-base must be a base above 1 (0 = the model's)\n");
-            return 2;
-        }
-        if (o.rope_freq_scale < 0 || o.yarn_orig_ctx < 0 || o.yarn_ext_factor < -1.0 || o.yarn_attn_factor <= 0 ||
-            o.yarn_beta_fast <= 0 || o.yarn_beta_slow <= 0) {
-            std::fprintf(stderr, "hero generate: invalid rope scaling knob (see usage: --yarn-ext-factor <0 = auto, "
-                                 "--yarn-orig-ctx 0 = default, the rest positive)\n");
-            return 2;
-        }
-    }
-    if (!std::isfinite(o.temperature) || o.temperature < 0 || !std::isfinite(o.top_p) ||
-        o.top_p <= 0 || o.top_p > 1 || o.top_k < 0 || o.expert_cache < -1 ||
-        o.pool_workers < 0 || std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(),
-                                           [](int slots) { return slots < 0; }) ||
-        (o.expert_cache_remote[1] > 0 && o.expert_cache_remote[0] == 0) ||
-        (o.expert_cache_remote[2] > 0 && o.expert_cache_remote[1] == 0)) {
-        std::fprintf(stderr, "hero generate: invalid sampling or resource parameter\n");
-        return 2;
-    }
-    if (o.expert_cache_remote_placement != "stripe" && o.expert_cache_remote_placement != "layer") {
-        std::fprintf(stderr, "hero generate: --expert-cache-remote-placement must be stripe or layer\n");
-        return 2;
-    }
-    if (o.remote_expert_opt && !o.serve) {
-        std::fprintf(stderr, "hero generate: --remote-expert-opt requires --serve\n");
-        return 2;
-    }
-
-    if (o.peer_device >= 1 && (!o.layer_split.empty() || o.expert_cache_remote[0] > 0)) {
-        std::fprintf(stderr, "hero generate: --peer-device cannot be combined with %s\n",
-                     !o.layer_split.empty() ? "--layer-split (use one or the other)"
-                                            : "--expert-cache-device1..3 (the peer tier already caches experts there)");
-        return 2;
-    }
-
-    if (o.native_flash_attn_short && o.max_context > 256) {
-        std::fprintf(stderr, "hero generate: --native-flash-attn-short requires --max-context <=256\n");
-        return 2;
-    }
-    if (o.native_flash_attn_short && (o.gpu_only_full || o.graph_only || o.gpu_stages)) {
-        std::fprintf(stderr, "hero generate: --native-flash-attn-short requires the normal decode loop for status validation\n");
-        return 2;
-    }
-
-    if (multi_gpu && (o.gpu_only_full || o.gpu_stages)) {
-        std::fprintf(stderr, "hero generate: --gpu-only-full and --gpu-stages replay the whole model through one "
-                             "session, which a layer split does not have; run them without --layer-split\n");
-        return 2;
-    }
-    if (!o.native_head_gguf.empty()) {
-        try {
-            o.native_head_shards = o.native_head_gguf == o.native_preset ? o.native_shards
-                                                                         : hero::gguf_split_paths(o.native_head_gguf);
-        } catch (const std::exception& e) {
-            std::fprintf(stderr, "hero generate: --native-head-gguf %s: %s\n", o.native_head_gguf.c_str(), e.what());
-            return 2;
-        }
-    }
-    if (o.native_ple_key && (o.native_dense_gguf.empty() || o.no_ple)) {
-        std::fprintf(stderr, "hero generate: --native-ple-key requires PLE and --native-dense-gguf\n");
-        return 2;
-    }
-    if (o.cpu_oracle_q8_0 && (o.expert_cache != 0 || !o.expert_profile.empty())) {
-        std::fprintf(stderr, "hero generate: --cpu-oracle-q8-0 cannot be combined with --expert-cache or --expert-profile until the GPU expert contract matches\n");
-        return 2;
-    }
-
-    hero::kernels::cpu::expert_set_oracle_q8_0(o.cpu_oracle_q8_0);
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86) || defined(HERO_GPU_METAL)
-
-    const char* isa_floor = hero::kernels::cpu::isa_floor_build();
-#if defined(HERO_GPU_METAL)
-    hero::metal_engine::set_model_shard(o.native_preset.c_str());
-    o.mmap_experts = true;
-    if (false) {
-#else
-    if (!hero::kernels::cpu::cpu_avx2_ok() && isa_floor[0] == '\0') {
-#endif
-        std::fprintf(stderr, "hero generate: this CPU (%s) does not support AVX2 with FMA and F16C, which this engine's "
-                             "CPU expert kernels need; HERO runs on Intel Haswell (2013), AMD Zen (2017) or newer. "
-                             "Older CPUs are EXPERIMENTAL and slow: setup compiles an engine for them on this PC "
-                             "(HERO_ISA_FLOOR, see \"Older CPUs\" in docs/INSTALL.md)\n",
-                     hero::kernels::cpu::cpu_name().c_str());
-        return 2;
-    }
-    if (isa_floor[0] != '\0') {
-        const bool avx_floor = std::strcmp(isa_floor, "avx") == 0;
-        if (avx_floor ? !hero::kernels::cpu::cpu_avx1_ok() : !hero::kernels::cpu::cpu_sse42_ok()) {
-            std::fprintf(stderr, "hero generate: this engine is the older-CPU build for %s, which this CPU (%s) does "
-                                 "not have%s\n", avx_floor ? "AVX" : "SSE4.2 with POPCNT",
-                         hero::kernels::cpu::cpu_name().c_str(),
-                         avx_floor ? "; compile it with HERO_ISA_FLOOR=none" : "");
-            return 2;
-        }
-        if (!hero::kernels::cpu::cpu_avx2_ok())
-            std::fprintf(stderr, "hero generate: EXPERIMENTAL older-CPU build (ggml-cpu for %s): this CPU has no AVX2, "
-                                 "so the CPU's experts run on ggml-cpu's kernels - expect it to be slow\n", isa_floor);
-        else
-            std::fprintf(stderr, "hero generate: this is the older-CPU build (ggml-cpu for %s); this CPU has AVX2, "
-                                 "and the normal build is faster on it\n", isa_floor);
-    }
-
-#else
-    if (o.cpu_oracle_q8_0) {
-        std::fprintf(stderr, "hero generate: --cpu-oracle-q8-0 is the x86 Q8_0 activation contract; this CPU uses the "
-                             "scalar quantizer\n");
-        return 2;
-    }
-#endif
-
     std::string err;
-    if (!o.native_head_gguf.empty() && !o.stream_token) {
-        std::fprintf(stderr, "--native-head-gguf requires --stream-token\n");
-        return 2;
-    }
-
-    {
-        const hero::core::ModelGeometry g0;
-        if (!hero::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
-            std::fprintf(stderr, "hero generate: %s\n", err.c_str());
-            return 1;
-        }
-
-        const auto& lay = hero::kernels::cpu::expert_layout();
-        for (int64_t l = 0; lay.native && l < (int64_t) lay.fmt.size(); ++l) {
-            const auto& f = lay.fmt[(size_t) l];
-            if (!hero::kernels::native_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff)) {
-                std::fprintf(stderr, "hero generate: layer %lld's experts are %s/%s (ggml types %d/%d), which this "
-                                     "engine has no GPU kernels for\n", (long long) l,
-                             hero::ggml_type_name((uint32_t) f.gu_type), hero::ggml_type_name((uint32_t) f.d_type),
-                             f.gu_type, f.d_type);
-                return 1;
-            }
-#if defined(HERO_PREFILL_MMQ)
-
-            (void) hero::prefill::mmq::supported(f.gu_type);
-            (void) hero::prefill::mmq::supported(f.d_type);
-#endif
-        }
-
-        if (hero::kernels::cpu::hadamard_spec().any()) {
-            std::fprintf(stderr, "hero generate: APR pack: Hadamard-folded experts (block %d)\n",
-                         hero::kernels::cpu::hadamard_spec().block);
-#if defined(HERO_USE_HIP) || defined(HERO_HIP_GFX906)
-            int dev = 0;
-            cudaDeviceProp p{};
-            if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
-                std::string arch(p.gcnArchName);
-                if (const size_t colon = arch.find(':'); colon != std::string::npos) arch.resize(colon);
-                if (arch != "gfx1151")
-                    std::fprintf(stderr, "hero generate: warning: Hadamard-folded experts are validated end to end "
-                                         "on gfx1151 among AMD GPUs, not yet on %s\n", arch.c_str());
-            } else {
-                (void) cudaGetLastError();
-            }
-#endif
-        }
-    }
+    hero::kernels::RopeScaling rope_cfg;
+    if (const int code = hero::program::configure_model(o, rope_cfg, profile_text != nullptr, devices.distributed())) return code;
     const bool native_pack = hero::kernels::cpu::expert_layout().native;
-    if (profile_text && !native_pack) {
-        std::fprintf(stderr, "hero: FULCRUM_PROFILE requires a native expert pack\n");
-        return 2;
-    }
-
     const int64_t slot_guard = native_pack ? (int64_t) hero::prefill::Prefill::slot_guard_bytes() : 0;
-
-    if (primary_device != 0) {
-        int n_vis = 0;
-        if (cudaGetDeviceCount(&n_vis) != cudaSuccess || primary_device >= n_vis) {
-            cudaGetLastError();
-            std::fprintf(stderr, "hero generate: HERO_PRIMARY_DEVICE=%d: no such visible device (%d visible)\n",
-                         primary_device, n_vis);
-            return 2;
-        }
-        if (cudaSetDevice(primary_device) != cudaSuccess) {
-            std::fprintf(stderr, "hero generate: HERO_PRIMARY_DEVICE=%d: cudaSetDevice failed: %s\n",
-                         primary_device, cudaGetErrorString(cudaGetLastError()));
-            return 1;
-        }
-        std::fprintf(stderr, "hero generate: primary device from HERO_PRIMARY_DEVICE: CUDA%d\n", primary_device);
-    }
-
-    const bool nib_asked = nib::config().on || nib::config().error.rfind("HERO_EXPERT_NIBBLE=", 0) == 0;
     const int64_t nib_chunk_asked = o.prefill_chunk;
-    if (nib_asked) {
-        std::string why = nibble_refusal(o);
-        if (why.empty()) {
-            nib::set_layers(nib::plan_layers(hero::kernels::cpu::expert_layout(), why));
-            if (why.empty() && !nib::any_on())
-                why = "no layer of this pack is IQ2_S / IQ3_XXS / IQ3_S at 2560 x 640 among HERO_EXPERT_NIBBLE_FMTS "
-                      "and outside HERO_EXPERT_NIBBLE_SKIP";
-            if (why.empty()) (void) hero::prefill::Prefill::nibble_prompt_check(why);
-        }
-        if (!why.empty()) {
-
-            std::fprintf(stderr, "hero generate: WARNING: HERO_EXPERT_NIBBLE is off for this start: %s; the expert slots "
-                                 "stay GGUF blocks\n", why.c_str());
-            nib::set_layers({});
-        } else {
-            o.adapt_swaps = 0;
-            o.peer_adapt_swaps = 0;
-            const auto& lay = hero::kernels::cpu::expert_layout();
-            int64_t n_on = 0, by_fmt[3] = {0, 0, 0};
-            uint64_t more = 0;
-            for (int64_t l = 0; l < lay.n_layers; ++l) {
-                const nib::LayerVram& v = nib::layer(l);
-                if (!v.on) continue;
-                ++n_on;
-                ++by_fmt[v.gu_type == nib::kIQ2_S ? 0 : v.gu_type == nib::kIQ3_XXS ? 1 : 2];
-                more += (v.slot_bytes - (v.raw_bytes + 255) / 256 * 256) * (uint64_t) lay.n_expert;
-            }
-            std::fprintf(stderr, "hero generate: HERO_EXPERT_NIBBLE: %lld of %lld layers keep their gate/up experts as 4-bit "
-                                 "codes in VRAM (IQ2_S %lld, IQ3_XXS %lld, IQ3_S %lld), %.2f GiB more VRAM than their GGUF "
-                                 "blobs for all %lld experts of each; the adaptive tier is off (--adapt-swaps 0)%s\n",
-                         (long long) n_on, (long long) lay.n_layers, (long long) by_fmt[0], (long long) by_fmt[1],
-                         (long long) by_fmt[2], (double) more / 1073741824.0, (long long) lay.n_expert,
-                         nib::config().recheck ? "; HERO_EXPERT_NIBBLE_RECHECK: every slot's hash after each request" : "");
-        }
-    }
-
     const char* early_env = std::getenv("HERO_EARLY_REMOTE_CONTEXTS");
     const bool early_remote = early_env && early_env[0] == '1';
-    for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0 && (r == 0 || early_remote)) {
-
-        double free_gib = 0;
-        if (!hero::core::RemoteExperts::preflight(remote_dev[r], free_gib, err)) {
-            std::fprintf(stderr, "hero generate: %s\n", err.c_str());
-            return 1;
-        }
-        std::fprintf(stderr, "hero generate: CUDA%d context ready, %.2f GiB free before expert arena registration\n",
-                     remote_dev[r], free_gib);
-    }
+    if (const int code = hero::program::activate_devices(devices, o, early_remote)) return code;
+    hero::program::configure_nibbles(o);
 
     if (o.pcie_frac < 0.0) {
         const auto& lay0 = hero::kernels::cpu::expert_layout();
@@ -2308,7 +429,7 @@ int main(int argc, char** argv) {
         return fulcrum::SchedulingOptions{
             .explicit_share = pcie_given,
             .native_pack = native_pack,
-            .multi_gpu = multi_gpu,
+            .multi_gpu = devices.distributed(),
             .batched = o.batch > 0,
             .timeline = e == nullptr || std::strcmp(e, "0") != 0,
             .measured = env_on("HERO_PCIE_BALANCE"),
@@ -2495,7 +616,7 @@ int main(int argc, char** argv) {
         }
         if (native_pack) skip.insert("token_embd.weight");
 
-        if (!o.native_dense_gguf.empty() && !multi_gpu && hero::core::NativeDense::hc_q8_requested())
+        if (!o.native_dense_gguf.empty() && !devices.distributed() && hero::core::NativeDense::hc_q8_requested())
             hero::core::NativeDense::add_hc_skip(o.pack, skip);
     }
 
@@ -2506,11 +627,11 @@ int main(int argc, char** argv) {
         return v != nullptr && v[0] != 0 && std::string(v) != "0";
     }();
 
-    const bool stage_trim = trim_asked && multi_gpu && !split_auto && !split_at.empty();
-    if (o.trim_stage_weights && !multi_gpu)
+    const bool stage_trim = trim_asked && devices.distributed() && !split_auto && !split_at.empty();
+    if (o.trim_stage_weights && !devices.distributed())
         std::fprintf(stderr, "hero generate: --trim-stage-weights needs a layer split across GPUs (ignored)\n");
 
-    const bool late_weights = trim_asked && multi_gpu && split_auto;
+    const bool late_weights = trim_asked && devices.distributed() && split_auto;
 
     auto add_foreign = [&](int64_t lb, int64_t le, std::set<std::string>& out, bool keep_routers) {
         std::FILE* f = std::fopen((o.pack + "/index.txt").c_str(), "rb");
@@ -2534,10 +655,10 @@ int main(int argc, char** argv) {
     }
 
     const bool hc_req8_env = std::getenv("HERO_HC_REQ8") != nullptr && std::atoi(std::getenv("HERO_HC_REQ8")) != 0;
-    if (hc_req8_env && multi_gpu)
+    if (hc_req8_env && devices.distributed())
         std::fprintf(stderr, "hero generate: WARNING: HERO_HC_REQ8 does not support a layer split yet - the BF16 "
                              "projections are used\n");
-    const bool hc_q8 = hc_req8_env && !multi_gpu;
+    const bool hc_q8 = hc_req8_env && !devices.distributed();
     if (hc_q8) hero::core::WeightTable::hc_q8_names(g.n_layers, skip);
     uint64_t pool_bytes = 0;
     if (!hero::core::WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
@@ -2800,7 +921,7 @@ int main(int argc, char** argv) {
         if (pio.mode == hero::kernels::PleIo::Direct) {
 
             std::string dev;
-            if (!under_wddm() && on_rotational_disk(o.ple_gguf, dev) == 1)
+            if (!under_wddm() && hero::program::on_rotational_disk(o.ple_gguf, dev) == 1)
                 std::fprintf(stderr, "hero generate: WARNING: the n-gram table (%s) is on a rotational disk (%s): "
                                      "--ple-io direct reads it at random and can stall a prompt for minutes (#605). "
                                      "--ple-io ram (it then needs RAM for the table) or the model on an SSD is "
@@ -2889,7 +1010,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (multi_gpu && split_auto && o.split_skip_if_fits) {
+    if (devices.distributed() && split_auto && o.split_skip_if_fits) {
         std::vector<std::pair<int32_t, int32_t>> prof;
         int64_t pslots = 0;
         std::string perr;
@@ -2918,10 +1039,7 @@ int main(int argc, char** argv) {
                              dp.name, prof.size(), (double) pairs_bytes / 1073741824.0, (double) session / 1073741824.0,
                              (long long) o.max_context, (double) fb / 1073741824.0,
                              (double) (room - pairs_bytes) / 1073741824.0);
-                multi_gpu = false;
-                split_auto = false;
-                split_devs.clear();
-                split_at.clear();
+                devices.use_primary_only();
                 o.layer_split.clear();
             } else {
                 std::fprintf(stderr, "hero generate: --split-skip-if-fits: CUDA0 (%s) would hold only %.2f of the "
@@ -2932,6 +1050,7 @@ int main(int argc, char** argv) {
             }
         }
     }
+    const bool multi_gpu = devices.distributed();
     hero::core::Verifier::set_commit_async(!multi_gpu);
 
     const bool mtp_first_ok = [&] {
@@ -3208,7 +1327,8 @@ int main(int argc, char** argv) {
     if (multi_gpu && split_auto) {
         const auto& lay = hero::kernels::cpu::expert_layout();
         const int ns = (int) stages.size() + 1;
-        std::vector<int64_t> cap((size_t) ns), used((size_t) ns);
+        std::vector<int64_t> cap((size_t) ns);
+        std::vector<int> stage_devices((size_t) ns);
 
         auto stage_left = [&](int i, int64_t lb, int64_t le) -> int64_t {
             return cap[(size_t) i] - (int64_t) hero::core::session_bytes(g, o.max_context, K, lb, le) -
@@ -3217,6 +1337,7 @@ int main(int argc, char** argv) {
         std::vector<double> layer_ms((size_t) ns);
         for (int i = 0; i < ns; ++i) {
             const int dev = i == 0 ? 0 : stages[(size_t) i - 1]->dev;
+            stage_devices[(size_t) i] = dev;
             cap[(size_t) i] = stage_room(i == 0 ? -1 : dev, i > 0, mtp_first ? i == 0 : i + 1 == ns, true);
             int sms = 0, khz = 0;
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
@@ -3254,87 +1375,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "hero generate: layer split auto: CUDA%d link %.1f GB/s -> miss cost x%.2f\n",
                          i == 0 ? 0 : stages[(size_t) i - 1]->dev, bw, link_scale[(size_t) i]);
         }
-        const double miss_ms = std::getenv("HERO_SPLIT_MISS_MS") ? std::atof(std::getenv("HERO_SPLIT_MISS_MS")) : 190.0;
-
-        const size_t n_ranked = profile.size();
-        const double cover_b = std::getenv("HERO_SPLIT_COVER_B") ? std::atof(std::getenv("HERO_SPLIT_COVER_B")) : 3.0;
-        std::vector<double> mass(n_ranked);
-        double total_mass = 0;
-
-        const bool coverage_curve = ns >= 4 || std::getenv("HERO_SPLIT_COVER_B") != nullptr;
-        for (size_t r = 0; r < n_ranked; ++r) {
-            if (!coverage_curve) {
-                total_mass += (mass[r] = std::pow((double) r + 1.0, -1.2));
-                continue;
-            }
-            const double hi = std::pow(1.0 - (double) r / (double) n_ranked, cover_b);
-            const double lo = std::pow(1.0 - (double) (r + 1) / (double) n_ranked, cover_b);
-            total_mass += (mass[r] = hi - lo);
-        }
         auto cost = [&](int64_t l) -> int64_t {
             return native_pack ? hero::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(l), slot_guard)
                                : (int64_t) lay.max_blob;
         };
-
-        std::vector<int64_t> held_cnt((size_t) ns, 0);
-        const int64_t kAutoLendPct = [] {
-            const char* v = std::getenv("HERO_PREFILL_LEND_PCT");
-            return v ? (int64_t) std::atoi(v)
-                     : (int64_t) (hero::prefill::Prefill::pinned_share() >= 0.9 ? 90 : 85);
-        }();
-        auto predict = [&](const std::vector<int64_t>& at, double& held_mass, int64_t& held) -> double {
-
-            std::vector<int64_t> capr((size_t) ns);
-            for (int i = 0; i < ns; ++i) {
-                const int64_t lb = i == 0 ? 0 : at[(size_t) i - 1];
-                const int64_t le = i + 1 < ns ? at[(size_t) i] : g.n_layers;
-                capr[(size_t) i] = stage_left(i, lb, le);
-            }
-            std::fill(used.begin(), used.end(), 0);
-            std::fill(held_cnt.begin(), held_cnt.end(), 0);
-            held_mass = 0;
-            held = 0;
-            std::vector<double> mass_i((size_t) ns, 0.0), held_i((size_t) ns, 0.0);
-            std::vector<bool> full((size_t) ns, false);
-            for (size_t r = 0; r < profile.size(); ++r) {
-                const int64_t l = profile[r].first;
-                int st = 0;
-                while (st + 1 < ns && l >= at[(size_t) st]) ++st;
-                mass_i[(size_t) st] += mass[r];
-                if (full[(size_t) st]) continue;
-                if (used[(size_t) st] + cost(l) > capr[(size_t) st]) { full[(size_t) st] = true; continue; }
-                used[(size_t) st] += cost(l);
-                held_mass += mass[r];
-                held_i[(size_t) st] += mass[r];
-                ++held;
-                ++held_cnt[(size_t) st];
-            }
-            held_mass /= std::max(total_mass, 1e-9);
-
-            double ms = 0.0;
-            for (int i = 0; i < ns; ++i)
-                ms += miss_ms * link_scale[(size_t) i] * std::max(0.0, mass_i[(size_t) i] - held_i[(size_t) i]) /
-                      std::max(total_mass, 1e-9);
-            for (int i = 0; i < ns; ++i) {
-                const int64_t lb = i == 0 ? 0 : at[(size_t) i - 1], le = i + 1 < ns ? at[(size_t) i] : g.n_layers;
-                ms += (double) (le - lb) * layer_ms[(size_t) i];
-            }
-            return ms;
-        };
-        std::vector<int64_t> best, at((size_t) ns - 1);
-        double best_ms = 1e30, best_mass = 0;
-        int64_t best_held = 0, tried = 0;
-
-        double best_max = 1e30;
-        auto stage_max = [&](const std::vector<int64_t>& cuts) {
-            double m = 0;
-            for (int i = 0; i < ns; ++i) {
-                const int64_t lb = i == 0 ? 0 : cuts[(size_t) i - 1], le = i + 1 < ns ? cuts[(size_t) i] : g.n_layers;
-                m = std::max(m, (double) (le - lb) * layer_ms[(size_t) i]);
-            }
-            return m;
-        };
-        const double tie_eps = 1e-6;
 
         auto chunk_bytes = [&](int64_t lb, int64_t c) -> uint64_t {
             hero::core::qsa_set_kv_resident(o.kv_resident);
@@ -3366,317 +1410,14 @@ int main(int argc, char** argv) {
 
             return hero::prefill::Prefill::bytes_needed_no_ring(g, ss, c);
         };
-        struct PartStat { int64_t lb, le; int64_t used; int64_t cnt; int64_t cap; };
-        auto can_start = [&](const std::vector<PartStat>& parts) -> bool {
-            const int64_t kMaxBlob = (int64_t) nibble_max_slot_bytes();
-            auto slots_est_of = [&](int i, uint64_t cn) -> int64_t {
-                if (parts[i].cnt <= 0) return -1;
-                const uint64_t avg = (parts[i].used > 0)
-                    ? (uint64_t) parts[i].used / (uint64_t) parts[i].cnt : (uint64_t) kMaxBlob;
-                return (int64_t) ((cn + avg - 1) / avg);
-            };
-            auto fit_one = [&](int i, int64_t c, bool cap) -> bool {
-                const int64_t k = slots_est_of(i, chunk_bytes(parts[i].lb, c));
-                if (k <= 0 || k + 128 > parts[i].cnt) return false;
-                return !(cap && k * 100 > kAutoLendPct * parts[i].cnt);
-            };
-            auto all_fit = [&](int64_t c, bool cap) -> bool {
-                for (int i = 0; i < ns; ++i) if (!fit_one(i, c, cap)) return false;
-                return true;
-            };
-
-            int64_t chunk = 0;
-            if (o.prefill_auto) {
-                int64_t lo = 1, hi = 8192 / 256, best = 0;
-                while (lo <= hi) {
-                    const int64_t mid = lo + (hi - lo) / 2;
-                    if (all_fit(mid * 256, true)) { best = mid * 256; lo = mid + 1; } else hi = mid - 1;
-                }
-                chunk = best;
-            } else {
-                for (int64_t c = o.prefill_chunk; c >= 256; c /= 2) if (all_fit(c, false)) { chunk = c; break; }
-            }
-            auto room_mib = [&](int i) -> int64_t { return (int64_t) ((parts[i].cap - parts[i].used) >> 20); };
-            static const bool gate_dbg = std::getenv("HERO_LAYER_SPLIT_GATE") != nullptr;
-            if (gate_dbg) {
-                std::fprintf(stderr, "gate: K=%lld chunk=%lld", (long long) (ns == 2 ? parts[1].lb : 0), (long long) chunk);
-                for (int i = 0; i < ns; ++i) {
-                    const uint64_t cn = chunk_bytes(parts[i].lb, chunk > 0 ? chunk : 256);
-                    std::fprintf(stderr, " | CUDA%d lb=%lld cnt=%lld used=%lldMiB cap=%lldMiB room=%lldMiB need=%lldMiB slots=%lld",
-                                 i == 0 ? 0 : (int) stages[(size_t) i - 1]->dev, (long long) parts[i].lb,
-                                 (long long) parts[i].cnt, (long long) (parts[i].used >> 20),
-                                 (long long) (parts[i].cap >> 20), (long long) room_mib(i),
-                                 (long long) (cn >> 20), (long long) slots_est_of(i, cn));
-                }
-                std::fprintf(stderr, "\n");
-            }
-            if (chunk == 0) {
-                for (int i = 0; i < ns; ++i)
-                    if (room_mib(i) < (int64_t) (chunk_bytes(parts[i].lb, 256) >> 20) + 1536) return false;
-                return true;
-            }
-            for (int i = 0; i < ns; ++i) {
-                const uint64_t cn = chunk_bytes(parts[i].lb, chunk);
-                const int64_t k = slots_est_of(i, cn);
-                const bool lends = k > 0 && k + 128 <= parts[i].cnt && k * 100 <= kAutoLendPct * parts[i].cnt;
-                if (lends) continue;
-                if (room_mib(i) >= (int64_t) (cn >> 20) + 1536) continue;
-                return false;
-            }
-            return true;
-        };
-
-        auto parts_of = [&](const std::vector<int64_t>& at) {
-            std::vector<PartStat> parts((size_t) ns);
-            for (int i = 0; i < ns; ++i) {
-                parts[i].lb = i == 0 ? 0 : at[i - 1];
-                parts[i].le = i + 1 < ns ? at[i] : g.n_layers;
-                parts[i].used = used[i];
-                parts[i].cnt = held_cnt[i];
-                parts[i].cap = stage_left(i, parts[i].lb, parts[i].le);
-            }
-            return parts;
-        };
-        bool gate_on = true;
-        int64_t min_stage_layers = 1;
-        std::vector<int64_t> stage_floors;
-
-        std::vector<std::pair<double, std::vector<int64_t>>> priced;
-        auto consider = [&]() {
-            if (min_stage_layers > 1 && hero::program::split_rules::smallest_stage(at, g.n_layers) < min_stage_layers)
-                return;
-            if (!stage_floors.empty() && hero::program::split_rules::below_floors(at, g.n_layers, stage_floors))
-                return;
-            double hm = 0;
-            int64_t held = 0;
-            const double ms = predict(at, hm, held);
-            ++tried;
-            if (ns <= 3) priced.emplace_back(ms, at);
-            const double mx = stage_max(at);
-            if (ms < best_ms - tie_eps || (ms <= best_ms + tie_eps && mx < best_max - tie_eps)) {
-
-                if (gate_on && !can_start(parts_of(at))) return;
-                best = at; best_ms = std::min(ms, best_ms); best_mass = hm; best_held = held; best_max = mx;
-            }
-        };
-        const int64_t L = g.n_layers;
-
-        auto proportional = [&]() {
-            double total = 0;
-            for (const double c : layer_ms) total += 1.0 / c;
-            double acc = 0;
-            for (int i = 0; i + 1 < ns; ++i) {
-                acc += 1.0 / layer_ms[(size_t) i];
-                at[(size_t) i] = std::clamp<int64_t>((int64_t) std::llround(acc / total * (double) L),
-                                                     i == 0 ? 2 : at[(size_t) i - 1] + 1, L - (ns - 1 - i));
-            }
-            consider();
-        };
-        auto search = [&]() {
-        priced.clear();
-        if (ns == 2) {
-            for (int64_t k = 2; k < L; ++k) { at[0] = k; consider(); }
-
-            if (best.empty()) proportional();
-        } else if (ns == 3) {
-            for (int64_t k1 = 2; k1 + 1 < L; ++k1)
-                for (int64_t k2 = k1 + 1; k2 < L; ++k2) { at[0] = k1; at[1] = k2; consider(); }
-            if (best.empty()) proportional();
-        } else if (ns == 4) {
-
-            const size_t stride = (size_t) L + 1;
-            std::vector<double> held_mass_at((size_t) ns * (size_t) L * stride, -1.0);
-            std::vector<int64_t> held_at(held_mass_at.size(), 0);
-            std::vector<int64_t> used_at(held_mass_at.size(), 0);
-            auto range_hold = [&](int i, int64_t lb, int64_t le) -> size_t {
-                const size_t key = ((size_t) i * (size_t) L + (size_t) lb) * stride + (size_t) le;
-                if (held_mass_at[key] < 0.0) {
-
-                    const int64_t room = stage_left(i, lb, le);
-                    double hm = 0;
-                    int64_t used = 0, cnt = 0;
-                    for (size_t r = 0; r < profile.size(); ++r) {
-                        const int64_t l = profile[r].first;
-                        if (l < lb || l >= le) continue;
-                        if (used + cost(l) > room) break;
-                        used += cost(l);
-                        hm += mass[r];
-                        ++cnt;
-                    }
-                    held_mass_at[key] = hm;
-                    held_at[key] = cnt;
-                    used_at[key] = used;
-                }
-                return key;
-            };
-            const double denom = std::max(total_mass, 1e-9);
-            for (int64_t k1 = 2; k1 + 2 < L; ++k1)
-                for (int64_t k2 = k1 + 1; k2 + 1 < L; ++k2)
-                    for (int64_t k3 = k2 + 1; k3 < L; ++k3) {
-                        const size_t a = range_hold(0, 0, k1), b = range_hold(1, k1, k2);
-                        const size_t c = range_hold(2, k2, k3), d = range_hold(3, k3, L);
-                        const double hm = held_mass_at[a] + held_mass_at[b] + held_mass_at[c] + held_mass_at[d];
-                        const double ms = miss_ms * (1.0 - hm / denom) +
-                                          (double) k1 * layer_ms[0] + (double) (k2 - k1) * layer_ms[1] +
-                                          (double) (k3 - k2) * layer_ms[2] + (double) (L - k3) * layer_ms[3];
-                        if (min_stage_layers > 1 &&
-                            hero::program::split_rules::smallest_stage({k1, k2, k3}, L) < min_stage_layers) continue;
-                        if (!stage_floors.empty() && hero::program::split_rules::below_floors({k1, k2, k3}, L, stage_floors)) continue;
-                        ++tried;
-                        const double mx = stage_max({k1, k2, k3});
-                        if (!(ms < best_ms - tie_eps || (ms <= best_ms + tie_eps && mx < best_max - tie_eps))) continue;
-                        if (gate_on) {
-                            const int64_t lbs[4] = {0, k1, k2, k3};
-                            const int64_t les[4] = {k1, k2, k3, L};
-                            std::vector<PartStat> parts((size_t) ns);
-                            for (int i = 0; i < ns; ++i) {
-                                const size_t key = i == 0 ? a : i == 1 ? b : i == 2 ? c : d;
-                                parts[i].lb = lbs[i];
-                                parts[i].le = les[i];
-                                parts[i].used = used_at[key];
-                                parts[i].cnt = held_at[key];
-                                parts[i].cap = stage_left(i, lbs[i], les[i]);
-                            }
-                            if (!can_start(parts)) continue;
-                        }
-                        best = {k1, k2, k3};
-                        best_ms = std::min(ms, best_ms);
-                        best_max = mx;
-                        best_mass = hm / denom;
-                        best_held = held_at[a] + held_at[b] + held_at[c] + held_at[d];
-                    }
-
-            if (best.empty()) proportional();
-        } else {
-
-            proportional();
-        }
-        };
-        search();
-
-        if (!best.empty() && hero::program::split_rules::restriction_possible(g.n_layers, ns) &&
-            hero::program::split_rules::has_tiny_stage(best, g.n_layers)) {
-            const std::vector<int64_t> first = best;
-            const double first_ms = best_ms;
-            auto fmt = [](const std::vector<int64_t>& v) {
-                std::string s;
-                for (const int64_t k : v) s += (s.empty() ? "" : ",") + std::to_string(k);
-                return s;
-            };
-
-            bool share_pick = false;
-            if (ns == 2) {
-                std::vector<int64_t> rooms((size_t) ns);
-                for (int i = 0; i < ns; ++i)
-                    rooms[(size_t) i] = stage_left(i, g.n_layers * i / ns, g.n_layers * (i + 1) / ns);
-                const std::vector<int64_t> floors = hero::program::split_rules::share_floors(rooms, g.n_layers);
-                if (hero::program::split_rules::floors_exceed_minimum(floors)) {
-                    best.clear();
-                    best_ms = 1e30; best_max = 1e30; best_mass = 0; best_held = 0;
-                    stage_floors = floors;
-                    search();
-                    stage_floors.clear();
-                    share_pick = !best.empty();
-                    if (share_pick)
-                        std::fprintf(stderr, "hero generate: layer split auto: K=%s would give a stage fewer than %lld layers "
-                                             "(a tiny expert cache there clamps the prompt chunk of every card, #1616) and "
-                                             "leave that card idle; chose K=%s instead, which gives each card at least its "
-                                             "share of the layers by its room for experts (%.1f ms per decode window, not %.1f; "
-                                             "--layer-split N sets it by hand, #2644)\n", fmt(first).c_str(),
-                                     (long long) hero::program::split_rules::kMinStageLayers, fmt(best).c_str(), best_ms,
-                                     first_ms);
-                }
-            }
-            if (!share_pick) {
-                best.clear();
-                best_ms = 1e30; best_max = 1e30; best_mass = 0; best_held = 0;
-                min_stage_layers = hero::program::split_rules::kMinStageLayers;
-                search();
-                min_stage_layers = 1;
-                if (best.empty()) {
-                    best = first; best_ms = first_ms;
-                    std::fprintf(stderr, "hero generate: layer split auto: K=%s gives a stage fewer than %lld layers (a "
-                                         "tiny expert cache clamps the prompt chunk, #1616), but no placement with at least "
-                                         "that many layers can start; keeping it\n", fmt(first).c_str(),
-                                 (long long) hero::program::split_rules::kMinStageLayers);
-                } else {
-                    std::fprintf(stderr, "hero generate: layer split auto: K=%s would give a stage fewer than %lld layers "
-                                         "(a tiny expert cache there clamps the prompt chunk of every card, #1616); chose "
-                                         "K=%s instead (%.1f ms per decode window, not %.1f)\n", fmt(first).c_str(),
-                                 (long long) hero::program::split_rules::kMinStageLayers, fmt(best).c_str(), best_ms,
-                                 first_ms);
-                }
-            }
-        }
-
-        auto split_diagnosis = [&](const std::vector<int64_t>& at) {
-            const int64_t c = 512;
-            for (int i = 0; i < ns; ++i) {
-                const int dev = i == 0 ? 0 : stages[(size_t) i - 1]->dev;
-                const int64_t lb = i == 0 ? 0 : at[(size_t) i - 1];
-                const int64_t le = i + 1 < ns ? at[(size_t) i] : g.n_layers;
-                const uint64_t cn = chunk_bytes(lb, c);
-                const int64_t room_mib = (int64_t) (stage_left(i, lb, le) >> 20);
-                std::fprintf(stderr, "hero generate:   CUDA%d: a 512-token prompt needs %lld MiB of its own buffers "
-                                     "(+512 MiB headroom); %lld MiB is left for them after its session and cache\n",
-                             dev, (long long) (cn >> 20), (long long) room_mib);
-            }
-            std::fprintf(stderr, "hero generate: to make room: a smaller --max-context, --prefill 512, a smaller "
-                                 "--vram-reserve-mib, an explicit --layer-split, or close other programs using the GPU\n");
-        };
-        if (best.empty()) {
-
-            std::fprintf(stderr, "hero generate: layer split auto: no placement can start the prompt path on the "
-                                 "figures here; choosing by decode speed alone\n");
-            gate_on = false;
-            search();
-            if (!best.empty()) split_diagnosis(best);
-        }
-        if (best.empty()) {
-            std::fprintf(stderr, "hero generate: --layer-split auto: no valid split for %d GPUs (this model has %lld layers)\n",
-                         ns, (long long) g.n_layers);
-            return 2;
-        }
+        const hero::program::placement::PromptBudget budget{
+            (int64_t) nibble_max_slot_bytes(), prefill_lend_percent(), o.prefill_auto, o.prefill_chunk};
+        split_at = hero::program::placement::choose_cuts(g.n_layers, stage_devices, layer_ms, link_scale,
+                                                        profile, budget, stage_left, cost, chunk_bytes);
+        if (split_at.empty()) return 2;
         if (!carve_ok) {
             std::fprintf(stderr, "hero generate: %s\n", err.c_str());
             return 1;
-        }
-        split_at = best;
-        std::string ks;
-        for (const int64_t k : split_at) ks += (ks.empty() ? "" : ",") + std::to_string(k);
-        std::fprintf(stderr, "hero generate: layer split auto: K=%s - predicted %.1f ms per decode window; the caches "
-                             "hold %lld of %zu profiled pairs (~%.1f%% of the routed mass), best of %lld placements\n",
-                     ks.c_str(), best_ms, (long long) best_held, profile.size(), 100.0 * best_mass, (long long) tried);
-
-        {
-            const double lo = *std::min_element(layer_ms.begin(), layer_ms.end());
-            const double hi = *std::max_element(layer_ms.begin(), layer_ms.end());
-            const double llo = *std::min_element(link_scale.begin(), link_scale.end());
-            const double lhi = *std::max_element(link_scale.begin(), link_scale.end());
-            const bool mixed = hi > lo * 1.10 || lhi > llo * 1.10;
-            const double near_pct = std::getenv("HERO_SPLIT_NEAR_TIE_PCT") ? std::atof(std::getenv("HERO_SPLIT_NEAR_TIE_PCT")) : 4.0;
-            if (mixed && near_pct > 0 && ns <= 3 && best_ms > 0 && !priced.empty()) {
-                const std::vector<int64_t>* alt = nullptr;
-                double alt_ms = 1e30;
-                for (const auto& pc : priced) {
-                    if (pc.first > best_ms * (1.0 + near_pct / 100.0) || pc.first >= alt_ms) continue;
-                    int64_t dist = 0;
-                    for (size_t i = 0; i < pc.second.size() && i < best.size(); ++i)
-                        dist = std::max<int64_t>(dist, std::llabs(pc.second[i] - best[i]));
-                    if (dist < 3) continue;
-                    if (gate_on && !can_start(parts_of(pc.second))) continue;
-                    alt = &pc.second;
-                    alt_ms = pc.first;
-                }
-                if (alt != nullptr) {
-                    std::string as;
-                    for (const int64_t k : *alt) as += (as.empty() ? "" : ",") + std::to_string(k);
-                    std::fprintf(stderr, "hero generate: layer split auto: NEAR TIE - K=%s is predicted %.1f ms per decode "
-                                         "window, within %.1f%% of K=%s (%.1f ms); the cards differ, so the prediction may not "
-                                         "rank them (it prices decode, not the prompt). To try the other: --layer-split %s\n",
-                                 as.c_str(), alt_ms, 100.0 * (alt_ms / best_ms - 1.0), ks.c_str(), best_ms, as.c_str());
-                }
-            }
         }
     }
     for (size_t i = 0; i < split_at.size(); ++i)
@@ -4178,6 +1919,12 @@ int main(int argc, char** argv) {
     }
 
     hero::core::FileExpertSource src;
+#if defined(HERO_USE_HIP)
+    struct WarmJoin {
+        std::thread worker;
+        ~WarmJoin() { if (worker.joinable()) worker.join(); }
+    } warm;
+#endif
     {
 
         int dev = 0;
@@ -4188,7 +1935,7 @@ int main(int argc, char** argv) {
 #if defined(HERO_USE_HIP)
         std::fprintf(stderr, "hero generate: GPU %d: %s (%s)\n", dev, name, named ? p.gcnArchName : "?");
 
-        if (named) g_warm_thr = std::thread([dev] { hero::prefill::warm_gemm_libraries(dev); });
+        if (named) warm.worker = std::thread([dev] { hero::prefill::warm_gemm_libraries(dev); });
 
 #if defined(_WIN32)
 
@@ -4714,9 +2461,7 @@ int main(int argc, char** argv) {
                          (double) ((uint64_t) q * per_layer_bytes) / 1073741824.0);
         }
     } else if (native_pack && o.expert_cache > 0 && !profile.empty()) {
-        size_t free_b = 0, total_b = 0;
-        free_b = hero::core::device_free_bytes(); (void) total_b;
-        const auto& lay = hero::kernels::cpu::expert_layout();
+        const size_t free_b = hero::core::device_free_bytes();
 
         const uint64_t budget = (uint64_t) o.expert_cache * ((nibble_max_slot_bytes() + 255) / 256 * 256);
         uint64_t used = 0;
@@ -4768,8 +2513,6 @@ int main(int argc, char** argv) {
         auto shrink_to = [&](int64_t keep_bytes) -> bool {
             if (keep_bytes <= 0) { o.expert_cache = 0; sized_slots.clear(); return false; }
             if (per_layer_bytes > 0) {
-
-                const auto& lay = hero::kernels::cpu::expert_layout();
                 int64_t q = keep_bytes / (int64_t) per_layer_bytes;
                 if (q > g.n_expert) q = g.n_expert;
                 sized_slots.clear();
@@ -5909,24 +3652,13 @@ int main(int argc, char** argv) {
         return slots_from_bytes(hero::prefill::Prefill::bytes_needed(g, ss, c, srcp != nullptr));
     };
 
-    auto request_chunk = [](int64_t tokens, int64_t max_chunk) -> int64_t {
-        if (tokens <= 0 || max_chunk <= 0) return 0;
-        const int64_t rounded = tokens > std::numeric_limits<int64_t>::max() - 255
-                                    ? tokens
-                                    : ((tokens + 255) / 256) * 256;
-        return std::min(max_chunk, rounded);
-    };
-
-    static const bool equal_chunks = [] { const char* e = std::getenv("HERO_PREFILL_EQUAL"); return e != nullptr && e[0] == '1'; }();
-    auto equal_chunk = [&](int64_t tokens, int64_t max_chunk) -> int64_t {
-        const int64_t plain = request_chunk(tokens, max_chunk);
-        if (!equal_chunks || tokens <= 0 || max_chunk <= 0) return plain;
-        const int64_t n = tokens / max_chunk + (tokens % max_chunk != 0);
-        const int64_t last = tokens - (n - 1) * max_chunk;
-        if (n <= 1 || last < hero::prefill::Prefill::stream_all_min_tokens()) return plain;
-        const int64_t per = tokens / n + (tokens % n != 0);
-        const int64_t rounded = per > std::numeric_limits<int64_t>::max() - 255 ? per : ((per + 255) / 256) * 256;
-        return std::min(max_chunk, rounded);
+    using hero::program::prefill_plan::request_chunk;
+    using hero::program::prefill_plan::biggest_chunk;
+    const char* equal_env = std::getenv("HERO_PREFILL_EQUAL");
+    const bool equal_chunks = equal_env && equal_env[0] == '1';
+    auto equal_chunk = [equal_chunks](int64_t tokens, int64_t cap) {
+        if (!equal_chunks) return request_chunk(tokens, cap);
+        return hero::program::prefill_plan::equal_chunk(tokens, cap, hero::prefill::Prefill::stream_all_min_tokens());
     };
 
     auto planned_chunk = [&](int64_t tokens, int64_t cap, int64_t plan) -> int64_t {
@@ -5934,11 +3666,7 @@ int main(int argc, char** argv) {
         return hero::program::prefill_plan::balanced_chunk(tokens, cap, plan);
     };
 
-    const int64_t kAutoLendPct = [] {
-        const char* v = std::getenv("HERO_PREFILL_LEND_PCT");
-        return v ? (int64_t) std::atoi(v)
-                 : (int64_t) (hero::prefill::Prefill::pinned_share() >= 0.9 ? 90 : 85);
-    }();
+    const int64_t kAutoLendPct = prefill_lend_percent();
 
     int64_t auto_ceiling = std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
 
@@ -5978,15 +3706,6 @@ int main(int argc, char** argv) {
     }
     if (o.prefill_auto_cap > 0) auto_ceiling = std::min<int64_t>(auto_ceiling, o.prefill_auto_cap);
 
-    auto biggest_chunk = [](int64_t ceiling, auto&& ok) -> int64_t {
-        if (ceiling < 256) return 0;
-        int64_t lo = 1, hi = ceiling / 256, best = 0;
-        while (lo <= hi) {
-            const int64_t mid = lo + (hi - lo) / 2;
-            if (ok(mid * 256)) { best = mid * 256; lo = mid + 1; } else hi = mid - 1;
-        }
-        return best;
-    };
     auto plan_lend = [&](int64_t& chunk) -> int64_t {
         auto slots_for = lend_slots;
 
@@ -6069,7 +3788,7 @@ int main(int argc, char** argv) {
         const uint64_t slack = 1200ull << 20;
         pp::Host host;
         host.page_cache = src.unbuffered() ? 0 : (hm->available > slack ? hm->available - slack : 0);
-        host.h2d_gbps = g_last_h2d_gbps > 0.0 ? g_last_h2d_gbps : 12.0;
+        host.h2d_gbps = last_h2d_gbps > 0.0 ? last_h2d_gbps : 12.0;
         std::string why;
         host.ssd_gbps = drive_read_gbps(o.native_preset.empty() ? o.pack : o.native_preset, why);
         if (const char* e = std::getenv("HERO_PREFILL_PLAN_TOKS"); e != nullptr && std::atof(e) > 0.0)
@@ -8853,29 +6572,9 @@ int main(int argc, char** argv) {
             return true;
         };
 
-        struct BSlot {
-            bool active = false, stop = false;
-            int32_t x = 0;
-            std::array<int32_t, hero::kernels::kVerifyMaxT> draft{};
-            bool draft_ready = false;
-            int n_drafts = 1;
-            int64_t p = 0;
-            int64_t produced = 0, max_new = 0;
-            Clock::time_point t0;
-
-            std::vector<int32_t> ids;
-            bool cached = false;
-            bool cvec = true;
-            bool img = false;
-
-            std::vector<ConvCheckpoint> checks;
-
-            bool partial = false, partial_from0 = false;
-
-            bool tainted = false;
-            ConvCheckpoint::PromptPlan partial_plan;
-        };
-        std::vector<BSlot> bs((size_t) std::max(o.batch, 0));
+        using hero::program::BatchSlot;
+        using hero::program::BatchGroup;
+        std::vector<BatchSlot> bs((size_t) std::max(o.batch, 0));
 
         double bt_run = 0, bt_commit = 0, bt_emit = 0;
         double bt_wait0 = 0, bt_pool0 = 0;
@@ -8907,9 +6606,9 @@ int main(int argc, char** argv) {
         };
         int admit_slot = -1;
         long long admit_max_new = 0;
-        auto batch_on = [&] { for (const BSlot& b : bs) if (b.active) return true; return false; };
+        auto batch_on = [&] { for (const BatchSlot& b : bs) if (b.active()) return true; return false; };
         auto stop_slot = [&](int b) {
-            if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
+            if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].cancel();
         };
 
         static const bool slot_copy_direct = [] {
@@ -9036,8 +6735,8 @@ int main(int argc, char** argv) {
         auto stage_verifier = [&](int k) -> hero::core::Verifier& { return k == 0 ? ver : stages[(size_t) k - 1]->ver; };
 
         auto park_slot = [&](int b) {
-            BSlot& sl = bs[(size_t) b];
-            if (!conversations.enabled() || sl.active || !sl.cached || sl.img || sl.ids.empty()) return;
+            BatchSlot& sl = bs[(size_t) b];
+            if (!conversations.enabled() || !sl.cached() || sl.img || sl.ids.empty()) return;
             auto prefix_of = [&](const std::vector<int32_t>& whole) {
                 return whole.size() >= sl.ids.size() && std::equal(sl.ids.begin(), sl.ids.end(), whole.begin());
             };
@@ -9090,7 +6789,7 @@ int main(int argc, char** argv) {
             int A = 0;
             for (size_t offset = 0; offset < bs.size() && S + (batch_mtp ? 2 : 1) <= hero::kernels::kVerifyMaxT; ++offset) {
                 const int b = (int) ((next_slot + offset) % bs.size());
-                if (bs[(size_t) b].active) {
+                if (bs[(size_t) b].active()) {
                     first[A] = S;
                     active[A++] = b;
                     rows[S] = b;
@@ -9157,10 +6856,8 @@ int main(int argc, char** argv) {
             std::vector<int> keep(bs.size(), 0);
             for (int a = 0; a < A; ++a) {
                 const int b = active[a], i = first[a];
-                const BSlot& sl = bs[(size_t) b];
-                const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outb[i]) != o.eos_ids.end();
-                keep[b] = batch_mtp && outb[i] == tok[i + 1] && !eos && !sl.stop &&
-                          sl.produced + 2 <= sl.max_new && sl.p + 3 <= o.max_context ? 2 : 1;
+                const BatchSlot& sl = bs[(size_t) b];
+                keep[b] = sl.verified_prefix(tok + i, outb + i, batch_mtp ? 2 : 1, o.eos_ids, o.max_context);
             }
             if (!(batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err))) {
                 std::printf("ERR %s\n", err.c_str());
@@ -9177,40 +6874,23 @@ int main(int argc, char** argv) {
             }
             for (int t = 0; t < A; ++t) {
                 const int b = active[t];
-                BSlot& sl = bs[(size_t) b];
+                BatchSlot& sl = bs[(size_t) b];
                 bool nf = false;
                 for (int r = first[t]; r < first[t] + (batch_mtp ? 2 : 1); ++r) nf = nf || ver.nonfinite_in(r);
                 if (nf) {
                     std::fprintf(stderr, "hero batch: non-finite logits (#879) in slot %d at position %lld: it ends "
                                          "(BDONE nonfinite) and the next request reads its prompt from token 0\n", b,
                                  (long long) pos[first[t]]);
-                    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                    std::printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms);
-                    sl.active = false;
-                    sl.cached = false;
-                    sl.checks.clear();
+                    batch_done(b, sl, "nonfinite");
+                    sl.fail();
                     nan_flush = true;
                     continue;
                 }
                 for (int j = 0; j < keep[b]; ++j) {
-                    const int32_t y = outb[first[t] + j];
-                    sl.ids.push_back(tok[first[t] + j]);
-                    std::printf("BT %d %d\n", b, (int) y);
-                    ++sl.produced;
-                    const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
-                    const char* fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
-                                    : sl.p + 2 > o.max_context ? "length" : nullptr;
-                    if (fin != nullptr) {
-                        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                        std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms);
-                        sl.active = false;
-                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
-                        break;
-                    }
-                    sl.x = y;
-                    sl.p += 1;
+                    const int row = first[t] + j;
+                    if (!emit_verified(b, sl, tok[row], outb[row], o.eos_ids, o.max_context, o.prompt_cache > 0)) break;
                 }
-                if (batch_mtp && sl.active) {
+                if (batch_mtp && sl.active()) {
 
                     const hero::core::OnDevice on_slot_mtp(slot_mtp[(size_t) b]->device());
                     const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
@@ -9311,25 +6991,12 @@ int main(int argc, char** argv) {
                          (int) hero::kernels::kVerifyMaxT);
             return 1;
         }
-        struct PGroup {
-            bool inflight = false;
-            int stage = 0;
-            int32_t tok[hero::kernels::kVerifyMaxT] = {};
-            int64_t pos[hero::kernels::kVerifyMaxT] = {};
-            int64_t since = 0;
-            int S = 0;
-            int active = 0;
-            Clock::time_point started;
-
-            int rows[hero::kernels::kVerifyMaxT] = {};
-            int hbase = 0;
-        };
-        std::vector<PGroup> pg((size_t) (piped ? o.batch_groups : 0));
+        std::vector<BatchGroup> pg((size_t) (piped ? o.batch_groups : 0));
         std::vector<int> stage_group((size_t) n_pipe, -1);
         int64_t pipe_tick = 0, rr = 0;
-        auto pipe_inflight = [&] { for (const PGroup& x : pg) if (x.inflight) return true; return false; };
+        auto pipe_inflight = [&] { for (const BatchGroup& x : pg) if (x.inflight()) return true; return false; };
         auto group_active = [&](int gi) {
-            for (int t = 0; t < GS; ++t) if (bs[(size_t) (gi * GS + t)].active) return true;
+            for (int t = 0; t < GS; ++t) if (bs[(size_t) (gi * GS + t)].active()) return true;
             return false;
         };
 
@@ -9363,7 +7030,7 @@ int main(int argc, char** argv) {
             }
             pm_drafting[(size_t) b] = 0;
 
-            BSlot& sl = bs[(size_t) b];
+            BatchSlot& sl = bs[(size_t) b];
             const int32_t* tok = slot_mtp[(size_t) b]->chain_tok();
             const float* prob = slot_mtp[(size_t) b]->chain_prob();
             sl.n_drafts = 1;
@@ -9376,11 +7043,7 @@ int main(int argc, char** argv) {
             return 1;
         };
 
-        auto pmtp_verdict = [&](PGroup& G, hero::core::Verifier& vk, const int32_t* outb) -> bool {
-            auto is_eos = [&](int32_t y) {
-                return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
-            };
-
+        auto pmtp_verdict = [&](BatchGroup& G, hero::core::Verifier& vk, const int32_t* outb) -> bool {
             struct Blk { int b = 0, f = 0, n = 0, keep = 1; };
             std::vector<Blk> blks;
             std::vector<int> keep(bs.size(), 1);
@@ -9388,15 +7051,13 @@ int main(int argc, char** argv) {
                 const int b = G.rows[t];
                 const int f = t;
                 while (t < G.S && G.rows[t] == b) ++t;
-                BSlot& sl = bs[(size_t) b];
+                BatchSlot& sl = bs[(size_t) b];
 
                 Blk blk;
                 blk.b = b;
                 blk.f = f;
                 blk.n = t - f;
-                while (blk.keep < blk.n && !sl.stop && outb[f + blk.keep - 1] == G.tok[f + blk.keep] &&
-                       !is_eos(outb[f + blk.keep - 1]))
-                    ++blk.keep;
+                blk.keep = sl.verified_prefix(G.tok + f, outb + f, blk.n, o.eos_ids, o.max_context);
                 keep[(size_t) b] = blk.keep;
                 bt_accepted += blk.keep - 1;
                 bt_tokens += blk.n - 1;
@@ -9411,47 +7072,28 @@ int main(int argc, char** argv) {
             for (int t = 0; t < G.S; ++t)
                 if (vk.nonfinite_in(t)) {
                     const int b = G.rows[t];
-                    BSlot& sl = bs[(size_t) b];
+                    BatchSlot& sl = bs[(size_t) b];
                     std::fprintf(stderr, "hero batch: non-finite logits (#879) in slot %d at position %lld: it ends (BDONE "
                                          "nonfinite) and the next request reads its prompt from token 0\n", b, (long long) sl.p);
-                    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                    std::printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms);
-                    sl.active = false;
-                    sl.cached = false;
-                    sl.draft_ready = false;
-                    sl.checks.clear();
+                    batch_done(b, sl, "nonfinite");
+                    sl.fail();
                     nan_flush = true;
                 }
             for (const Blk& blk : blks) {
-                BSlot& sl = bs[(size_t) blk.b];
-                if (!sl.active) continue;
+                BatchSlot& sl = bs[(size_t) blk.b];
+                if (!sl.active()) continue;
                 for (int j = 0; j < blk.keep; ++j) {
-                    const int32_t y = outb[blk.f + j];
-                    std::printf("BT %d %d\n", blk.b, (int) y);
-                    ++sl.produced;
                     ++bt_rows;
                     ++pipe_rows;
-                    const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
-                                    : sl.p + 2 > o.max_context ? "length" : nullptr;
-                    sl.ids.push_back(G.tok[blk.f + j]);
-                    if (fin != nullptr) {
-                        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                        std::printf("BDONE %d %lld %s %.1f\n", blk.b, (long long) sl.produced, fin, ms);
-                        sl.active = false;
-                        sl.draft_ready = false;
-
-                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
-                        break;
-                    }
-                    sl.x = y;
-                    sl.p += 1;
+                    const int row = blk.f + j;
+                    if (!emit_verified(blk.b, sl, G.tok[row], outb[row], o.eos_ids, o.max_context, o.prompt_cache > 0)) break;
                 }
             }
 
             const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
             for (const Blk& blk : blks) {
-                BSlot& sl = bs[(size_t) blk.b];
-                if (!sl.active) continue;
+                BatchSlot& sl = bs[(size_t) blk.b];
+                if (!sl.active()) continue;
                 const hero::core::OnDevice on_slot_mtp(slot_mtp[(size_t) blk.b]->device());
                 sl.draft_ready = false;
                 const float* src = vk.final_R_all() + (size_t) blk.f * stride;
@@ -9516,45 +7158,26 @@ int main(int argc, char** argv) {
                 if (r == 0) continue;
                 if (batch_telemetry_enabled) stage_in_flight.complete(k, Clock::now());
                 stage_group[(size_t) k] = -1;
-                PGroup& G = pg[(size_t) gi];
-                if (k + 1 < n_pipe) { G.stage = k + 1; G.since = pipe_tick; continue; }
+                BatchGroup& G = pg[(size_t) gi];
+                if (k + 1 < n_pipe) { G.advance(pipe_tick); continue; }
 
                 const int32_t* outb = vk.batch_out();
                 if (pmtp && !pmtp_verdict(G, vk, outb)) return false;
                 for (int t = 0; t < G.S && !pmtp; ++t) {
-                    BSlot& sl = bs[(size_t) (gi * GS + t)];
-                    if (!sl.active) continue;
+                    BatchSlot& sl = bs[(size_t) (gi * GS + t)];
+                    if (!sl.active()) continue;
                     if (vk.nonfinite_in(t)) {
                         std::fprintf(stderr, "hero batch: non-finite logits (#879) in slot %d at position %lld: it "
                                              "ends (BDONE nonfinite) and the next request reads its prompt from token 0\n",
                                      gi * GS + t, (long long) sl.p);
-                        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                        std::printf("BDONE %d %lld nonfinite %.1f\n", gi * GS + t, (long long) sl.produced, ms);
-                        sl.active = false;
-                        sl.cached = false;
-                        sl.checks.clear();
+                        batch_done(gi * GS + t, sl, "nonfinite");
+                        sl.fail();
                         nan_flush = true;
                         continue;
                     }
-                    const int32_t y = outb[t];
-                    std::printf("BT %d %d\n", gi * GS + t, (int) y);
-                    ++sl.produced;
                     ++bt_rows;
                     ++pipe_rows;
-                    const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
-                    const char* fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
-                                    : sl.p + 2 > o.max_context ? "length" : nullptr;
-                    sl.ids.push_back(sl.x);
-                    if (fin != nullptr) {
-                        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                        std::printf("BDONE %d %lld %s %.1f\n", gi * GS + t, (long long) sl.produced, fin, ms);
-                        sl.active = false;
-
-                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
-                    } else {
-                        sl.x = y;
-                        sl.p += 1;
-                    }
+                    emit_verified(gi * GS + t, sl, sl.x, outb[t], o.eos_ids, o.max_context, o.prompt_cache > 0);
                 }
                 std::fflush(stdout);
                 if (rows_wait != nullptr) {
@@ -9564,7 +7187,7 @@ int main(int argc, char** argv) {
                 }
                 ++bt_windows;
                 ++pa_windows;
-                G.inflight = false;
+                G.finish();
                 report_batch_window(G.S, G.active, !pipe_inflight() && !batch_on(), G.started);
             }
 
@@ -9573,7 +7196,7 @@ int main(int argc, char** argv) {
                 int pick = -1;
                 if (k > 0) {
                     for (int gi = 0; gi < (int) pg.size(); ++gi)
-                        if (pg[(size_t) gi].inflight && pg[(size_t) gi].stage == k &&
+                        if (pg[(size_t) gi].at_stage(k) &&
                             (pick < 0 || pg[(size_t) gi].since < pg[(size_t) pick].since))
                             pick = gi;
                     if (pick < 0) continue;
@@ -9581,7 +7204,7 @@ int main(int argc, char** argv) {
                     if (!may_start || pa_due()) continue;
                     for (int j = 0; j < (int) pg.size() && pick < 0; ++j) {
                         const int gi = (int) ((rr + j) % (int64_t) pg.size());
-                        if (pg[(size_t) gi].inflight || !group_active(gi)) continue;
+                        if (pg[(size_t) gi].inflight() || !group_active(gi)) continue;
                         if (pmtp) {
                             bool ready = true;
                             for (int t = 0; t < GS; ++t) {
@@ -9595,7 +7218,7 @@ int main(int argc, char** argv) {
                     }
                     if (pick < 0) continue;
                     rr = pick + 1;
-                    PGroup& G = pg[(size_t) pick];
+                    BatchGroup& G = pg[(size_t) pick];
                     G.S = 0;
                     if (pmtp) {
                         G.hbase = pmtp_rows_per_group * pick;
@@ -9603,16 +7226,14 @@ int main(int argc, char** argv) {
                         G.active = 0;
                         for (int t = 0; t < GS; ++t) {
                             const int b = pick * GS + t;
-                            const BSlot& sl = bs[(size_t) b];
-                            if (!sl.active) continue;
+                            const BatchSlot& sl = bs[(size_t) b];
+                            if (!sl.active()) continue;
                             ++G.active;
                             G.rows[G.S] = b;
                             G.tok[G.S] = sl.x;
                             G.pos[G.S] = sl.p;
                             ++G.S;
-                            int nd = sl.draft_ready && !sl.stop ? sl.n_drafts : 0;
-                            nd = (int) std::min<int64_t>(nd, std::min<int64_t>(sl.max_new - sl.produced - 1,
-                                                                                o.max_context - sl.p - 2));
+                            const int nd = sl.draft_ready ? std::min(sl.n_drafts, sl.draft_budget(o.max_context)) : 0;
                             for (int j = 0; j < nd; ++j) {
                                 G.rows[G.S] = b;
                                 G.tok[G.S] = sl.draft[(size_t) j];
@@ -9620,22 +7241,21 @@ int main(int argc, char** argv) {
                                 ++G.S;
                             }
                         }
-                        if (G.S == 0) { G.inflight = false; continue; }
+                        if (G.S == 0) continue;
                     } else {
                         G.active = 0;
-                        for (int t = 0; t < GS; ++t) if (bs[(size_t) (pick * GS + t)].active) {
+                        for (int t = 0; t < GS; ++t) if (bs[(size_t) (pick * GS + t)].active()) {
                             G.S = t + 1;
                             ++G.active;
                         }
                         for (int t = 0; t < G.S; ++t) {
-                            BSlot& sl = bs[(size_t) (pick * GS + t)];
-                            G.tok[t] = sl.active ? sl.x : 0;
-                            G.pos[t] = sl.active ? sl.p : 0;
-                            if (!sl.active) sl.cached = false;
+                            BatchSlot& sl = bs[(size_t) (pick * GS + t)];
+                            G.tok[t] = sl.active() ? sl.x : 0;
+                            G.pos[t] = sl.active() ? sl.p : 0;
+                            sl.discard_cache();
                         }
                     }
-                    G.inflight = true;
-                    G.stage = 0;
+                    G.begin();
                     if (batch_telemetry_enabled) G.started = Clock::now();
 
                     if (conc_serving && drive.d.failed) {
@@ -9645,7 +7265,7 @@ int main(int argc, char** argv) {
                     drive.d.failed = false;
                     apply_pending(false);
                 }
-                PGroup& G = pg[(size_t) pick];
+                BatchGroup& G = pg[(size_t) pick];
                 hero::core::progress().busy.store(true);
                 if (batch_telemetry_enabled) stage_in_flight.launch(k, Clock::now());
                 if (!(pmtp ? stage_verifier(k).batch_launch_rows(G.rows, G.S, G.hbase, G.tok, G.pos, err)
@@ -9688,7 +7308,7 @@ int main(int argc, char** argv) {
 
             if (pmtp && !pipe_inflight() && !batch_on() && !pmtp_settle()) return false;
             if (!pipe_inflight() && !batch_on() && bt_windows > 0) {
-                const double w = (double) bt_windows, wall = std::chrono::duration<double, std::milli>(Clock::now() - bt_start).count();
+                const double wall = std::chrono::duration<double, std::milli>(Clock::now() - bt_start).count();
                 char pa_txt[160] = "";
                 if (pipe_adapt_every > 0)
                     std::snprintf(pa_txt, sizeof pa_txt, "; adaptive tier (HERO_PIPE_ADAPT_EVERY): %lld rounds, %lld experts "
@@ -9726,8 +7346,8 @@ int main(int argc, char** argv) {
 
                 if (piped && line.rfind("BSTOP ", 0) != 0 &&
                     !(pipe_byield_nodrain_env() && line.rfind("BYIELD", 0) == 0)) {
-                    const int in_flight = trace ? (int) std::count_if(pg.begin(), pg.end(), [](const PGroup& G) {
-                                                      return G.inflight; }) : 0;
+                    const int in_flight = trace ? (int) std::count_if(pg.begin(), pg.end(), [](const BatchGroup& G) {
+                                                      return G.inflight(); }) : 0;
                     const auto td = Clock::now();
                     if (!pipe_drain()) return 1;
                     if (trace) {
@@ -9746,13 +7366,13 @@ int main(int argc, char** argv) {
 
             if (line.rfind("BSTOP ", 0) == 0) {
                 const int b = std::atoi(line.c_str() + 6);
-                if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
+                if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].cancel();
                 continue;
             }
             if (line.rfind("BYIELD", 0) == 0) {
                 if (trace && piped)
                     std::fprintf(stderr, "hero trace: BYIELD dropped, %d groups in flight\n",
-                                 (int) std::count_if(pg.begin(), pg.end(), [](const PGroup& G) { return G.inflight; }));
+                                 (int) std::count_if(pg.begin(), pg.end(), [](const BatchGroup& G) { return G.inflight(); }));
                 continue;
             }
             if (line.rfind("VRAM", 0) == 0) {
@@ -9775,7 +7395,7 @@ int main(int argc, char** argv) {
                 const long b = std::strtol(line.c_str() + (bimg ? 6 : 5), &e1, 10);
                 char* e2 = nullptr;
                 const long long mn = std::strtoll(e1, &e2, 10);
-                if (bs.empty() || b < 0 || b >= (long) bs.size() || bs[(size_t) b].active || mn < 1 || e2 == e1) {
+                if (bs.empty() || b < 0 || b >= (long) bs.size() || bs[(size_t) b].active() || mn < 1 || e2 == e1) {
                     std::printf("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", o.batch);
                     std::fflush(stdout);
                     continue;
@@ -10047,121 +7667,41 @@ int main(int argc, char** argv) {
                 std::printf("ERR expected: GEN <max_new> <id,id,...> or GENI <max_new> <file> <id,id,...>\n");
                 continue;
             }
-            char* endp = nullptr;
-            const long long max_new = std::strtoll(line.c_str() + (geni ? 5 : 4), &endp, 10);
-
-            float req_temperature = 0.0f, req_top_p = 1.0f;
-            int req_top_k = 20;
-            unsigned long long req_seed = 0;
-            float req_min_p = 0.0f, req_penalty_repeat = 1.0f, req_penalty_freq = 0.0f, req_penalty_present = 0.0f;
-            int req_penalty_last_n = 0;
-            std::string req_bias_text;
-            bool req_bias_present = false;
-            int req_cvec = 1;
-
-            int req_logprobs = -1;
-
-            std::vector<int32_t> req_allowed;
-
-            int req_ckpt = 1;
-
-            bool req_prefill_only = false;
-
-            int64_t req_pin = 0;
-
-            double req_pcie_frac = o.pcie_frac, req_spec_min_p = o.spec_min_p;
-            double req_pipe = -1.0;
-            int req_aux_cpus = -1;
-
-            std::vector<uint64_t> req_img_keys;
-            bool req_pcie_set = false;
-            if (endp != nullptr) {
-
-                for (;;) {
-                    while (*endp == ' ') ++endp;
-                    const char* start = endp;
-                    while (*endp != '\0' && *endp != ' ') ++endp;
-                    if (endp == start) break;
-                    const std::string tok(start, (size_t) (endp - start));
-                    const size_t eq = tok.find('=');
-                    if (eq == std::string::npos) { endp = const_cast<char*>(start); break; }
-                    const std::string key = tok.substr(0, eq);
-                    const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
-                    if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
-                    else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
-                    else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
-                    else if (key == "prefill") req_prefill_only = std::atoi(tok.c_str() + eq + 1) != 0;
-                    else if (key == "pin") req_pin = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
-                    else if (key == "temperature") req_temperature = fv;
-                    else if (key == "top_p") req_top_p = fv;
-                    else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
-                    else if (key == "logprobs") req_logprobs = std::atoi(tok.c_str() + eq + 1);
-                    else if (key == "allowed") {
-                        const std::string csv = tok.substr(eq + 1);
-                        size_t p = 0;
-                        while (p < csv.size()) {
-                            const size_t c = csv.find(",", p);
-                            const std::string one = csv.substr(p, c == std::string::npos ? std::string::npos : c - p);
-                            if (!one.empty()) req_allowed.push_back((int32_t) std::atoi(one.c_str()));
-                            if (c == std::string::npos) break;
-                            p = c + 1;
-                        }
-                    }
-                    else if (key == "min_p") req_min_p = fv;
-                    else if (key == "penalty_last_n") req_penalty_last_n = std::atoi(tok.c_str() + eq + 1);
-                    else if (key == "penalty_repeat") req_penalty_repeat = fv;
-                    else if (key == "penalty_freq") req_penalty_freq = fv;
-                    else if (key == "penalty_present") req_penalty_present = fv;
-                    else if (key == "seed") req_seed = std::strtoull(tok.c_str() + eq + 1, nullptr, 10);
-                    else if (key == "pcie_frac") { req_pcie_frac = std::clamp((double) fv, 0.0, 1.0); req_pcie_set = true; }
-                    else if (key == "spec_min_p") req_spec_min_p = std::clamp((double) fv, 0.0, 1.0);
-                    else if (key == "pipe") req_pipe = std::max(0.0, (double) fv);
-                    else if (key == "aux_cpus") req_aux_cpus = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
-                    else if (key == "img_keys") {
-                        req_img_keys.clear();
-                        const char* q = tok.c_str() + eq + 1;
-                        while (*q != '\0') {
-                            char* qe = nullptr;
-                            const unsigned long long v = std::strtoull(q, &qe, 16);
-                            if (qe == q) { req_img_keys.clear(); break; }
-                            req_img_keys.push_back((uint64_t) v);
-                            q = *qe == ',' ? qe + 1 : qe;
-                            if (*qe != ',' && *qe != '\0') { req_img_keys.clear(); break; }
-                        }
-                    }
-
-                }
-            }
-            if (profile_text && req_pcie_set) {
+            char* next = nullptr;
+            const long long max_new = std::strtoll(line.c_str() + (geni ? 5 : 4), &next, 10);
+            const char* endp = next;
+            auto request = hero::program::parse_request_options(endp, o.spec_min_p);
+            double req_pcie_frac = request.pcie_frac.value_or(o.pcie_frac);
+            if (profile_text && request.pcie_frac.has_value()) {
                 std::printf("ERR pcie_frac cannot override FULCRUM_PROFILE\n");
                 continue;
             }
-            sp.set_pipe_request(req_pipe);
             std::vector<float> req_bias;
             std::string bias_error;
-            if (req_bias_present && (o.batch > 0 ||
-                !hero::core::parse_logit_bias(req_bias_text, (int) n_vocab, req_bias, bias_error))) {
+            if (request.logit_bias && (o.batch > 0 ||
+                !hero::core::parse_logit_bias(*request.logit_bias, (int) n_vocab, req_bias, bias_error))) {
                 std::printf("ERR logit_bias: %s\n", o.batch > 0 ? "continuous batching is not supported" : bias_error.c_str());
                 continue;
             }
             std::string emb_path;
             if (geni && endp != nullptr) {
                 while (*endp == ' ') ++endp;
-                char* gap = std::strchr(endp, ' ');
+                const char* gap = std::strchr(endp, ' ');
                 if (gap != nullptr) { emb_path.assign(endp, (size_t) (gap - endp)); endp = gap; }
             }
             std::vector<int64_t> ids;
             std::string pe;
-            if ((max_new < 1 && !(max_new == 0 && req_prefill_only)) || (req_prefill_only && max_new != 0) || endp == nullptr ||
+            if ((max_new < 1 && !(max_new == 0 && request.prefill_only)) || (request.prefill_only && max_new != 0) || endp == nullptr ||
                 (geni && emb_path.empty()) || !parse_i64_list(endp, ids, pe)) {
                 std::printf("ERR bad request: %s\n", pe.empty() ? "max_new" : pe.c_str());
                 continue;
             }
             const int64_t n = (int64_t) ids.size();
-            if (req_prefill_only && (geni || o.batch > 0 || n < 2)) {
+            if (request.prefill_only && (geni || o.batch > 0 || n < 2)) {
                 std::printf("ERR prefill=1 needs a text prompt of at least 2 tokens and no --batch\n");
                 continue;
             }
+            sp.set_pipe_request(request.pipe);
             req_imgs.clear();
             if (geni && !o.vision) { std::printf("ERR this engine was started without --vision\n"); continue; }
             if (geni || !mrope_identity) {
@@ -10207,8 +7747,8 @@ int main(int argc, char** argv) {
                         {
                             const int64_t grid[3] = {im.n, im.nx, im.ny};
                             uint64_t h = fnv1a(grid, sizeof grid);
-                            if (req_img_keys.size() == imgs.size())
-                                h = fnv1a(&req_img_keys[k - 1], sizeof(uint64_t), h);
+                            if (request.img_keys.size() == imgs.size())
+                                h = fnv1a(&request.img_keys[k - 1], sizeof(uint64_t), h);
                             else
                                 h = fnv1a(img_rows.data() + im.off, (size_t) im.n * (size_t) g.n_embd * sizeof(float), h);
                             req_imgs.push_back({i, h});
@@ -10292,7 +7832,7 @@ int main(int argc, char** argv) {
                     if ((int32_t) ids[(size_t) i] != pre[(size_t) i]) return false;
                 return imgs_below(req_imgs, L) == pre_imgs;
             };
-            const bool want_cvec = hero::kernels::cvec().loaded() ? req_cvec != 0 : true;
+            const bool want_cvec = hero::kernels::cvec().loaded() ? request.cvec != 0 : true;
 
             if (!ver.wait_commit(err)) {
                 std::printf("ERR %s\n", err.c_str());
@@ -10332,8 +7872,8 @@ int main(int argc, char** argv) {
                 tail_ckpt_len = -1;
                 const size_t n_parked = conversations.clear();
                 size_t n_slots = 0, n_running = 0;
-                for (BSlot& sl : bs)
-                    if (sl.active) {
+                for (BatchSlot& sl : bs)
+                    if (sl.active()) {
                         sl.tainted = true;
                         ++n_running;
 
@@ -10342,10 +7882,8 @@ int main(int argc, char** argv) {
                                 for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
                             sl.checks.clear();
                         }
-                    } else if (sl.cached) {
-                        sl.cached = false;
-                        sl.partial = false;
-                        sl.checks.clear();
+                    } else if (sl.cached()) {
+                        sl.fail();
                         ++n_slots;
                     }
                 std::fprintf(stderr, "hero serve: after non-finite logits (#879): dropped the live session, %zu "
@@ -10390,10 +7928,10 @@ int main(int argc, char** argv) {
             const ConvCheckpoint* slot_ck = nullptr;
             if (o.prompt_cache > 0 && req_imgs.empty())
                 for (int b = 0; b < (int) bs.size(); ++b) {
-                    const BSlot& sl = bs[(size_t) b];
-                    const bool idle_source = !sl.active && sl.cached;
+                    const BatchSlot& sl = bs[(size_t) b];
+                    const bool idle_source = sl.cached();
 
-                    const bool active_source = sl.active && !sl.tainted && slot_ckpt_move_env() &&
+                    const bool active_source = sl.active() && !sl.tainted && slot_ckpt_move_env() &&
                                                (!use_mtp || batch_mtp || admit_slot >= 0);
                     if (sl.cvec != want_cvec || !(idle_source || active_source)) continue;
                     if (idle_source && (int64_t) sl.ids.size() > std::max(resume, slot_tokens) && starts_with(sl.ids, {})) {
@@ -10518,8 +8056,8 @@ int main(int argc, char** argv) {
             }
 
             bool pin_sibling = false;
-            if (req_pin > 0 && req_ckpt && o.prompt_cache >= 3 && !from_live && !incoming && slot_source < 0 &&
-                resume == req_pin && live_ok)
+            if (request.pin > 0 && request.ckpt && o.prompt_cache >= 3 && !from_live && !incoming && slot_source < 0 &&
+                resume == request.pin && live_ok)
                 for (const ConvCheckpoint& c : checks)
                     if ((int64_t) c.ids.size() == resume && c.pinned) pin_sibling = true;
 
@@ -10581,13 +8119,12 @@ int main(int argc, char** argv) {
                 } else {
                     checks.clear();
 
-                    if (slot_ck == nullptr && bs[(size_t) slot_source].partial && admit_slot == slot_source) {
+                    if (slot_ck == nullptr && bs[(size_t) slot_source].partial() && admit_slot == slot_source) {
                         resumed_from0 = bs[(size_t) slot_source].partial_from0;
                         resume_plan = bs[(size_t) slot_source].partial_plan;
                         resume_plan_at = slot_tokens;
                         resume_plan_end = resume_plan.to;
-                        bs[(size_t) slot_source].partial = false;
-                        bs[(size_t) slot_source].partial_plan = {};
+                        bs[(size_t) slot_source].consume_plan();
                     }
 
                     const bool move_cks = slot_ckpt_move_env() && admit_slot == slot_source;
@@ -10857,8 +8394,8 @@ int main(int argc, char** argv) {
             pp_reached = read_from;
             pp_exact = true;
             pp_t0 = r0;
-            pp_next_check = reread_to > 0 || !req_ckpt ? INT64_MAX : resume + o.prompt_cache_every;
-            pp_tail_saved = reread_to > 0 || !req_ckpt;
+            pp_next_check = reread_to > 0 || !request.ckpt ? INT64_MAX : resume + o.prompt_cache_every;
+            pp_tail_saved = reread_to > 0 || !request.ckpt;
             {
                 std::lock_guard<std::mutex> lk(part_mu);
                 part_at.clear();
@@ -11265,7 +8802,7 @@ int main(int argc, char** argv) {
                 const int64_t C_read = planned ? plan.chunk : C;
 
                 auto give_way = [&](int ys, int64_t q, std::string& err) -> bool {
-                    const bool can = ys < (int) bs.size() && !bs[(size_t) ys].active &&
+                    const bool can = ys < (int) bs.size() && !bs[(size_t) ys].active() &&
                                      (admit_slot < 0 || ys == admit_slot) && req_imgs.empty() && o.prompt_cache > 0 &&
                                      b0 - q > std::max<int64_t>(C_read, o.short_read);
                     std::string ye;
@@ -11273,14 +8810,8 @@ int main(int argc, char** argv) {
                     std::vector<int32_t> pre(ids.begin(), ids.begin() + q);
                     if (can) park_slot(ys);
                     if (can && copy_to_slot(ys, pre, ye)) {
-                        BSlot& sl = bs[(size_t) ys];
-                        sl = BSlot{};
-                        sl.ids = std::move(pre);
-                        sl.cached = true;
-                        sl.partial = true;
-                        sl.partial_from0 = read_from == 0 || resumed_from0;
-                        if (planned) sl.partial_plan = plan;
-                        sl.cvec = cvec_cached;
+                        BatchSlot& sl = bs[(size_t) ys];
+                        sl.park_prompt(std::move(pre), read_from == 0 || resumed_from0, planned ? &plan : nullptr, cvec_cached);
                         for (const ConvCheckpoint& c : checks)
                             if ((int64_t) c.ids.size() <= q && std::equal(c.ids.begin(), c.ids.end(), ids.begin(),
                                     [](int32_t x, int64_t y) { return (int64_t) x == y; }))
@@ -11293,7 +8824,7 @@ int main(int argc, char** argv) {
                         err = "yield";
                         return true;
                     }
-                    if (can) bs[(size_t) ys].cached = false;
+                    if (can) bs[(size_t) ys].discard_cache();
                     std::fprintf(stderr, "hero batch: BYIELD %d not taken at %lld of %lld%s%s\n", ys, (long long) q,
                                  (long long) n, ye.empty() ? "" : ": ", ye.c_str());
                     return false;
@@ -11636,19 +9167,8 @@ int main(int argc, char** argv) {
                 return 1;
             }
 
-            hero::kernels::SamplerParams req_sp;
-            req_sp.greedy = req_temperature <= 0.0f;
-            req_sp.temperature = req_temperature;
-            req_sp.top_p = req_top_p;
-            req_sp.top_k = req_top_k;
-            req_sp.seed = req_seed ? req_seed
-                                   : (unsigned long long) std::chrono::steady_clock::now().time_since_epoch().count();
-            req_sp.min_p = std::clamp(req_min_p, 0.0f, 1.0f);
-            req_sp.penalty_last_n = std::max(req_penalty_last_n, 0);
-            req_sp.penalty_repeat = req_penalty_repeat;
-            req_sp.penalty_freq = req_penalty_freq;
-            req_sp.penalty_present = req_penalty_present;
-            req_sp.counter = 0;
+            auto& req_sp = request.sampling;
+            if (!req_sp.seed) req_sp.seed = std::chrono::steady_clock::now().time_since_epoch().count();
             if (!ver.set_logit_bias(req_bias, err) || (pipe && !ver_b.set_logit_bias(req_bias, err))) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
@@ -11659,18 +9179,18 @@ int main(int argc, char** argv) {
             const bool gated_proposal = use_mtp && mtp.prob() && hero::core::spec_gate_pick() &&
                 gated_proposal_usable(o.pipeline_windows < 2 && o.batch == 0 && n_stages == 1 && !multi_gpu && drive.d.remote_count == 0,
                                       o.lookup_chain, o.adapt_swaps, req_pcie_frac != 0.0 || o.pcie_frac_auto, spec_cost, S,
-                                      req_spec_min_p);
+                                      request.spec_min_p);
             {
 
                 static const bool aux_start = hero::aux_cpus::enabled();
                 const bool was_on = hero::aux_cpus::enabled();
-                const bool want = req_aux_cpus < 0 ? aux_start : req_aux_cpus != 0;
+                const bool want = request.aux_cpus < 0 ? aux_start : request.aux_cpus != 0;
                 hero::aux_cpus::set_enabled(want);
                 if (want != was_on)
                     std::fprintf(stderr, "hero serve: aux cpus %s for this request%s\n", hero::aux_cpus::enabled() ? "ON" : "off",
                                  want && !hero::aux_cpus::enabled() ? " (asked for, but no CPU is spare: see the start-up line)" : "");
             }
-            ver.pause_pcie_balance(req_pcie_set);
+            ver.pause_pcie_balance(request.pcie_frac.has_value());
             drive.d.pcie_num = fulcrum::share_units(req_pcie_frac);
 
             for (int st = 0; st < split_drive.n; ++st)
@@ -11696,7 +9216,7 @@ int main(int argc, char** argv) {
                     }
 
             const int64_t last_turn = turn_at;
-            if (!req_ckpt) turn_at = -1;
+            if (!request.ckpt) turn_at = -1;
             int64_t root_at = -1;
             if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 && (read_from == 0 || resumed_from0))
                 for (int64_t i = 1; i < last_turn; ++i)
@@ -11721,17 +9241,17 @@ int main(int argc, char** argv) {
                 }
                 return found;
             };
-            if (req_pin > 0) {
-                if (o.prompt_cache < 3 || !req_ckpt)
-                    std::fprintf(stderr, "hero serve: pin=%lld ignored: %s\n", (long long) req_pin,
-                                 req_ckpt ? "it needs --prompt-cache 3 or more" : "ckpt=0 keeps no checkpoint");
-                else if (req_pin >= n - 1)
+            if (request.pin > 0) {
+                if (o.prompt_cache < 3 || !request.ckpt)
+                    std::fprintf(stderr, "hero serve: pin=%lld ignored: %s\n", (long long) request.pin,
+                                 request.ckpt ? "it needs --prompt-cache 3 or more" : "ckpt=0 keeps no checkpoint");
+                else if (request.pin >= n - 1)
                     std::fprintf(stderr, "hero serve: pin=%lld ignored: the prefix must be shorter than the prompt "
-                                 "(%lld tokens)\n", (long long) req_pin, (long long) n);
-                else if (req_pin > read_from) pin_at = req_pin;
-                else if (!pin_checkpoint(req_pin))
+                                 "(%lld tokens)\n", (long long) request.pin, (long long) n);
+                else if (request.pin > read_from) pin_at = request.pin;
+                else if (!pin_checkpoint(request.pin))
                     std::fprintf(stderr, "hero serve: pin=%lld: the cache has no checkpoint there to pin (it resumed from "
-                                 "%lld)\n", (long long) req_pin, (long long) read_from);
+                                 "%lld)\n", (long long) request.pin, (long long) read_from);
             }
             std::vector<int64_t> cuts = {reread_to, root_at, message_at, turn_at, n - 1};
             if (pin_at >= 0) {
@@ -12020,9 +9540,9 @@ int main(int argc, char** argv) {
 
                 auto t_rule = [&](const float* pr, int from, int avail) {
                     int T = S_mtp;
-                    if (req_spec_min_p > 0.0) {
+                    if (request.spec_min_p > 0.0) {
                         T = 1;
-                        while (T < S_mtp && from + T - 1 < avail && pr[from + T - 1] >= (float) req_spec_min_p) ++T;
+                        while (T < S_mtp && from + T - 1 < avail && pr[from + T - 1] >= (float) request.spec_min_p) ++T;
                     }
                     return std::max(1, std::min(T, 1 + avail - from));
                 };
@@ -12239,9 +9759,9 @@ int main(int argc, char** argv) {
 
                             const int k = k_ready;
                             bool decided = k >= S_mtp - 1;
-                            if (!decided && req_spec_min_p > 0.0)
+                            if (!decided && request.spec_min_p > 0.0)
                                 for (int j = 0; j < k; ++j)
-                                    if (mtp.chain_prob()[j] < (float) req_spec_min_p) { decided = true; break; }
+                                    if (mtp.chain_prob()[j] < (float) request.spec_min_p) { decided = true; break; }
                             if (decided) {
                                 if (!prepare_restart(k)) return die("invalid pipeline proposal");
                                 tre("CE", A.seq, A.T);
@@ -12257,9 +9777,9 @@ int main(int argc, char** argv) {
                         if (!b_done && (chain == DraftChain::Continue || A.ready())) {
                             const int base = A.T - 1;
                             bool decided = r == 1 || k >= base + S_mtp;
-                            if (!decided && k > base + 1 && req_spec_min_p > 0.0)
+                            if (!decided && k > base + 1 && request.spec_min_p > 0.0)
                                 for (int j = base + 1; j < k; ++j)
-                                    if (op[j] < (float) req_spec_min_p) { decided = true; break; }
+                                    if (op[j] < (float) request.spec_min_p) { decided = true; break; }
                             if (decided) {
                                 float pa = 1.0f;
                                 if (chain == DraftChain::Continue) {
@@ -12364,7 +9884,7 @@ int main(int argc, char** argv) {
                     const bool eos = outputs.stopped;
                     for (int i = 0; i < outputs.count; ++i) {
                         std::printf("T %d\n", (int) outp[(size_t) i]);
-                        if (req_logprobs >= 0) emit_lp_line(V1(A), i, outp[(size_t) i], req_logprobs, req_allowed);
+                        if (request.logprobs >= 0) emit_lp_line(V1(A), i, outp[(size_t) i], request.logprobs, request.allowed);
                         hero::core::progress_beat();
                         ++produced_n;
                         if (o.suffix_draft > 0) sfx.append(outp[(size_t) i]);
@@ -12510,7 +10030,7 @@ int main(int argc, char** argv) {
                     const int room = (int) std::min<int64_t>(S, o.max_context - p);
                     source_policy.apply_costs(p);
                     if (!prepare_gated_window(proposal, generation, sfx, source_policy, o.suffix_draft > 0,
-                                               first_window, room, S_mtp, (int) ver.vocab(), (float) req_spec_min_p,
+                                               first_window, room, S_mtp, (int) ver.vocab(), (float) request.spec_min_p,
                                                mtp.spec_q(), drafts.data(), dprob.data(), sbuf.data(), sfx_match, err)) {
                         std::printf("ERR %s\n", err.c_str()); return 1;
                     }
@@ -12520,9 +10040,9 @@ int main(int argc, char** argv) {
                     T = use_mtp ? S_mtp : 1;
                     if (use_mtp && spec_cost && !first_window) {
                         T = std::clamp(chain_rows, 1, S_mtp);
-                    } else if (use_mtp && req_spec_min_p > 0.0) {
+                    } else if (use_mtp && request.spec_min_p > 0.0) {
                         T = 1;
-                        while (T < S_mtp && dprob[(size_t) T - 1] >= (float) req_spec_min_p) ++T;
+                        while (T < S_mtp && dprob[(size_t) T - 1] >= (float) request.spec_min_p) ++T;
                     }
                     if (first_window) T = merge_T > 0 ? merge_T : 1;
 
@@ -12786,7 +10306,7 @@ int main(int argc, char** argv) {
                 const bool eos = outputs.stopped;
                 for (int i = first_output; i < first_output + outputs.count; ++i) {
                     std::printf("T %d\n", (int) outv[(size_t) i]);
-                    if (req_logprobs >= 0) emit_lp_line(ver, i, outv[(size_t) i], req_logprobs, req_allowed);
+                    if (request.logprobs >= 0) emit_lp_line(ver, i, outv[(size_t) i], request.logprobs, request.allowed);
                     hero::core::progress_beat();
                     ++produced_n;
                     if (sfx_on) sfx.append(outv[(size_t) i]);
@@ -12802,7 +10322,7 @@ int main(int argc, char** argv) {
                 generation = {};
                 const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
                 const bool drafted = !use_mtp || eos || produced_n >= max_new ||
-                                     mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
+                                     mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) request.spec_min_p,
                                                nullptr, gated_proposal ? &generation : nullptr);
                 {
                     const Clock::time_point tw3 = Clock::now();
@@ -12916,9 +10436,9 @@ int main(int argc, char** argv) {
 
                 live.swap(consumed);
                 live_imgs = imgs_below(req_imgs, (int64_t) live.size());
-                live_ok = o.prompt_cache > 0 && req_ckpt;
+                live_ok = o.prompt_cache > 0 && request.ckpt;
                 if (nf_hit) live_ok = false;
-            } else if (!nf_hit && pp_exact && pp_reached > 0 && o.prompt_cache > 0 && req_ckpt &&
+            } else if (!nf_hit && pp_exact && pp_reached > 0 && o.prompt_cache > 0 && request.ckpt &&
                        pp_reached <= (int64_t) cur.size()) {
 
                 live.assign(cur.begin(), cur.begin() + pp_reached);
@@ -13081,24 +10601,17 @@ int main(int argc, char** argv) {
                 if (cont) park_slot(admit_slot);
                 if (cont && !copy_to_slot(admit_slot, live, err)) {
                     std::fprintf(stderr, "hero serve: batch admission failed: %s\n", err.c_str());
-                    bs[(size_t) admit_slot].cached = false;
+                    bs[(size_t) admit_slot].discard_cache();
                     cont = false;
                 }
                 const auto tc1 = Clock::now();
                 if (cont) {
                     ver.set_slot_sampling(admit_slot, req_sp);
-                    BSlot& sl = bs[(size_t) admit_slot];
+                    BatchSlot& sl = bs[(size_t) admit_slot];
                     if (ckpt_pool.on())
                         for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
-                    sl = BSlot{};
                     const auto tc2 = Clock::now();
-                    sl.active = true;
-                    sl.x = x;
-                    sl.p = p;
-                    sl.produced = 1;
-                    sl.max_new = admit_max_new;
-                    sl.t0 = Clock::now();
-                    sl.ids = live;
+                    sl.admit(x, p, admit_max_new, live, cvec_cached, !live_imgs.empty());
                     if (batch_mtp) {
                         int nd = 1;
                         if (!slot_mtp[(size_t) admit_slot]->draft_first(1, ver.final_R_all(), sl.x,
@@ -13111,8 +10624,6 @@ int main(int argc, char** argv) {
                         sl.n_drafts = std::max(1, nd);
                         sl.draft_ready = true;
                     }
-                    sl.cvec = cvec_cached;
-                    sl.img = !live_imgs.empty();
                     const ConvCheckpoint* best = nullptr;
                     size_t best_at = 0;
                     for (size_t i = 0; i < checks.size(); ++i) {

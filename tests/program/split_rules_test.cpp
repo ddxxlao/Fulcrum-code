@@ -2,14 +2,50 @@
 #include <cstdlib>
 #include <vector>
 
-#include "hero/program/split_rules.hpp"
+#include "hero/program/layer_placement.hpp"
 
 using namespace hero::program::split_rules;
 
 static int failed = 0;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); ++failed; } } while (0)
 
+static void check_placement() {
+    using namespace hero::program::placement;
+    const auto room = [](int, int64_t, int64_t) { return int64_t(4) << 30; };
+    const auto slot = [](int64_t) { return int64_t(1024); };
+    const auto chunk = [](int64_t, int64_t n) { return uint64_t(n) << 10; };
+    const PromptBudget budget{1024, 85, true, 8192};
+    std::vector<std::pair<int32_t, int32_t>> profile;
+    for (int layer = 0; layer < 24; ++layer) profile.emplace_back(layer, 0);
+    for (int n : {2, 3, 4}) {
+        std::vector<int> devices;
+        std::vector<int64_t> expected;
+        for (int i = 0; i < n; ++i) {
+            devices.push_back(i);
+            if (i) expected.push_back(i * 24 / n);
+        }
+        const std::vector<double> speed(n, 1.0);
+        const auto cuts = choose_cuts(24, devices, speed, speed, profile, budget, room, slot, chunk);
+        CHECK(cuts == expected);
+        CHECK(choose_cuts(n, devices, speed, speed, profile, budget, room, slot, chunk).empty());
+    }
+    const std::vector<double> weights(24, 1.0);
+    const auto price = [&](int cut) {
+        return estimate({cut}, 24, {1, 1}, {1, 1}, profile, weights, 24, 190, room, slot);
+    };
+    const auto a = price(6);
+    const auto b = price(18);
+    CHECK(a.parts[0].cnt == 6 && a.parts[1].cnt == 18 && a.parts[0].used == 6 * 1024);
+    CHECK(b.parts[0].cnt == 18 && b.parts[1].cnt == 6 && b.parts[0].used == 18 * 1024);
+    CHECK(a.mass == 1.0 && a.held == 24 && a.ms == 24);
+    std::vector<PartStat> parts{{0, 12, 0, 0, int64_t(1536) << 20}, {12, 24, 0, 0, int64_t(1536) << 20}};
+    CHECK(can_start_prompt(parts, {0, 1}, budget, chunk));
+    --parts.back().cap;
+    CHECK(!can_start_prompt(parts, {0, 1}, budget, chunk));
+}
+
 int main() {
+    check_placement();
 
     CHECK(smallest_stage({2, 3, 20}, 48) == 1);
     CHECK(has_tiny_stage({2, 3, 20}, 48));

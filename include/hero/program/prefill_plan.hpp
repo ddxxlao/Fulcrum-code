@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -96,6 +97,33 @@ inline Pick choose(const Host& h, const Tier& t, int64_t tokens, const std::vect
         p.changed = false;
     }
     return p;
+}
+
+inline int64_t request_chunk(int64_t tokens, int64_t max_chunk) {
+    if (tokens <= 0 || max_chunk <= 0) return 0;
+    const int64_t rounded = tokens > std::numeric_limits<int64_t>::max() - 255
+                                ? tokens
+                                : ((tokens + 255) / 256) * 256;
+    return std::min(max_chunk, rounded);
+}
+
+inline int64_t equal_chunk(int64_t tokens, int64_t cap, int64_t stream_min) {
+    if (tokens <= 0 || cap <= 0) return 0;
+    const int64_t n = tokens / cap + (tokens % cap != 0);
+    const int64_t last = tokens - (n - 1) * cap;
+    if (n <= 1 || last < stream_min) return request_chunk(tokens, cap);
+    return request_chunk(tokens / n + (tokens % n != 0), cap);
+}
+
+template<class Fits>
+inline int64_t biggest_chunk(int64_t ceiling, Fits&& ok) {
+    if (ceiling < 256) return 0;
+    int64_t lo = 1, hi = ceiling / 256, best = 0;
+    while (lo <= hi) {
+        const int64_t mid = lo + (hi - lo) / 2;
+        if (ok(mid * 256)) { best = mid * 256; lo = mid + 1; } else hi = mid - 1;
+    }
+    return best;
 }
 
 inline int64_t balanced_chunk(int64_t tokens, int64_t cap, int64_t plan) {
